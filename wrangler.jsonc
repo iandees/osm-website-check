@@ -18,6 +18,10 @@
       "migrations_dir": "migrations"
     }
   ],
+  // Politeness: one Durable Object per registrable domain spaces fetches DOMAIN_INTERVAL_MS
+  // apart, globally. Checks that would wait too long are re-queued with a delay.
+  "durable_objects": { "bindings": [{ "name": "DOMAIN_GATE", "class_name": "DomainGate" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DomainGate"] }],
   "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "osm-website-checker" }],
   "queues": {
     "producers": [{ "binding": "QUEUE", "queue": "osm-website-checks" }],
@@ -28,7 +32,7 @@
         "max_batch_timeout": 5,
         "max_retries": 3,
         // Raise gradually once results look sane; this caps total outbound rate.
-        "max_concurrency": 10,
+        "max_concurrency": 200,
         "dead_letter_queue": "osm-website-checks-dlq"
       }
     ]
@@ -37,6 +41,9 @@
     // Identify the bot honestly with a page explaining what it is.
     "USER_AGENT": "OSMWebsiteChecker/0.1 (+https://osm-website-checker.93b6cf.workers.dev/about.html)",
     "FETCH_TIMEOUT_MS": "15000",
-    "RECHECK_DAYS": "30"
+    "RECHECK_DAYS": "30",
+    "DOMAIN_INTERVAL_MS": "3000",
+    // Emergency brake: queued URLs on these domains are dropped unchecked.
+    "HOLD_DOMAINS": ""
   }
 }

@@ -73,6 +73,27 @@ describe("buildJosmFile", () => {
     expect(calls).toHaveLength(3); // [1,2] -> 404, then [1] and [2]
   });
 
+  it("adds missing tags only when still absent", async () => {
+    const { fetchImpl } = mockApi({
+      node: [
+        { id: 1, lat: 1, lon: 2, ...meta, tags: { name: "A" } },
+        { id: 2, lat: 1, lon: 2, ...meta, tags: { name: "B", phone: "+32 2 000 00 00" } },
+      ],
+    });
+    const { xml, summary } = await buildJosmFile([], () => {}, {
+      fetchImpl,
+      adds: [
+        { osm_type: "node", osm_id: 1, tag: "phone", value: "+32 2 123 45 67" },
+        { osm_type: "node", osm_id: 1, tag: "opening_hours", value: "Mo-Fr 09:00-17:00" },
+        { osm_type: "node", osm_id: 2, tag: "phone", value: "+32 2 123 45 67" },
+      ],
+    });
+    expect(summary).toMatch(/1 modified objects \(2 tag changes\)\. 1 skipped/);
+    expect(xml).toContain('<tag k="phone" v="+32 2 123 45 67"/>');
+    expect(xml).toContain('<tag k="opening_hours" v="Mo-Fr 09:00-17:00"/>');
+    expect(xml).not.toContain('id="2"');
+  });
+
   it("refuses very large batches", async () => {
     const rows = Array.from({ length: 5001 }, (_, i) => ({ osm_type: "node", osm_id: i + 1, key: "website", value: "x", part: 0, suggested_value: "y" }));
     const { xml, summary } = await buildJosmFile(rows, () => {}, { fetchImpl: async () => { throw new Error("no"); } });

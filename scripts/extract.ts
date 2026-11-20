@@ -2,14 +2,15 @@
  * Extract URL-ish tags from an OSM PBF.
  *
  *   npm run extract -- <region.osm.pbf | https://…/region.osm.pbf> [--out data]
- *                      [--boundaries other.osm.pbf] [--no-admin] [--keep-input]
+ *                      [--boundaries other.osm.pbf] [--no-admin] [--keep-input] [--max-per-domain 200]
  *
  * A URL is downloaded to <out>/download.osm.pbf, filtered once, then deleted (unless
  * --keep-input). osmium can't filter from a pipe without dropping way/relation geometry.
  *
  * Writes:
  *   data/tags.ndjson   one row per (object, tag, ;-separated part) with syntax issues
- *   data/urls.txt      unique normalized URLs to check over HTTP
+ *   data/urls.txt      unique normalized URLs to check over HTTP (sampled per domain)
+ *   data/sampled-out.txt URLs left out because their domain has more than --max-per-domain
  *   data/admin.parquet country / region / city per object (see scripts/admin.ts)
  */
 import { spawn, spawnSync } from "node:child_process";
@@ -19,17 +20,23 @@ import { join } from "node:path";
 import { OSMIUM_FILTERS, analyzeValue, isUrlKey } from "../src/shared/url";
 import { parseOplLine } from "../src/shared/opl";
 import { ADMIN_FILTERS, assignAdmin } from "./admin";
+import { OSM_COMPARE_KEYS } from "../src/shared/compare";
+import { sampleByDomain } from "../src/shared/sample";
 
 const args = process.argv.slice(2);
-const input = args.find((a: string, i: number) => !a.startsWith("--") && !["--out", "--boundaries"].includes(args[i - 1]));
+const input = args.find((a: string, i: number) => !a.startsWith("--") && !["--out", "--boundaries", "--max-per-domain"].includes(args[i - 1]));
 const outIdx = args.indexOf("--out");
 const outDir = outIdx >= 0 ? args[outIdx + 1] : "data";
 const bIdx = args.indexOf("--boundaries");
 const boundarySource = bIdx >= 0 ? args[bIdx + 1] : undefined;
 const skipAdmin = args.includes("--no-admin");
 const keepInput = args.includes("--keep-input");
+// Domains with thousands of links (heritage registers, store locators) are sampled rather than
+// crawled exhaustively; 0 disables sampling.
+const mpdIdx = args.indexOf("--max-per-domain");
+const maxPerDomain = mpdIdx >= 0 ? Number(args[mpdIdx + 1]) : 200;
 if (!input) {
-  console.error("usage: npm run extract -- <input.osm.pbf | url> [--out data] [--boundaries other.osm.pbf] [--no-admin] [--keep-input]");
+  console.error("usage: npm run extract -- <input.osm.pbf | url> [--out data] [--boundaries other.osm.pbf] [--no-admin] [--keep-input] [--max-per-domain 200]");
   process.exit(1);
 }
 mkdirSync(outDir, { recursive: true });
@@ -93,6 +100,9 @@ for await (const line of rl) {
   const keys = Object.keys(obj.tags).filter(isUrlKey);
   if (!keys.length) continue;
   stats.objects++;
+  // Tags compared against the website's structured data (phone, hours, address).
+  const compareTags = Object.fromEntries(OSM_COMPARE_KEYS.filter((k) => k in obj.tags).map((k) => [k, obj.tags[k]]));
+  const osmTags = Object.keys(compareTags).length ? JSON.stringify(compareTags) : null;
   for (const key of keys) {
     const value = obj.tags[key];
     stats.tags++;
@@ -112,6 +122,7 @@ for await (const line of rl) {
         issues: p.issues.join(",") || null,
         lon: obj.lon,
         lat: obj.lat,
+        osm_tags: osmTags,
       };
       if (!tagsOut.write(JSON.stringify(row) + "\n")) await new Promise((r) => tagsOut.once("drain", r));
     }
@@ -119,12 +130,24 @@ for await (const line of rl) {
 }
 await new Promise<void>((r) => tagsOut.end(r));
 
+const { keep, sampledOut, domains } = sampleByDomain(urls, maxPerDomain);
+const writeLines = async (path: string, lines: Iterable<string>) => {
+  const w = createWriteStream(path);
+  for (const l of lines) if (!w.write(l + "\n")) await new Promise((r) => w.once("drain", r));
+  await new Promise<void>((r) => w.end(r));
+};
+await writeLines(join(outDir, "sampled-out.txt"), sampledOut);
+if (domains.size) {
+  const top = [...domains].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([d, n]) => `${d} (${n})`);
+  console.error(`sampled ${domains.size} domains to ${maxPerDomain} URLs each, leaving out ${sampledOut.size}: ${top.join(", ")}`);
+}
+
 const urlsOut = createWriteStream(join(outDir, "urls.txt"));
-for (const u of urls) {
+for (const u of keep) {
   if (!urlsOut.write(u + "\n")) await new Promise((r) => urlsOut.once("drain", r));
 }
 await new Promise<void>((r) => urlsOut.end(r));
 
-console.error(JSON.stringify({ ...stats, unique_urls: urls.size }, null, 2));
+console.error(JSON.stringify({ ...stats, unique_urls: urls.size, to_check: keep.length, sampled_out: sampledOut.size }, null, 2));
 
 if (!skipAdmin) assignAdmin(boundarySource ?? combined, outDir);

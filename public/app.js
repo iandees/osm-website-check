@@ -30,14 +30,28 @@ const STATUSES = [
   ["info", "blocked", "Got 401/403/429 or a bot challenge. Inconclusive; the site probably just blocks bots."],
   ["info", "ip_host", "Points at a bare IP address, which the checker can't fetch."],
   ["info", "skipped", "Not checked (e.g. an unusual port)."],
+  ["info", "not_sampled", "Not checked: this domain has hundreds or thousands of links, so only a sample of them was checked."],
   ["info", "unchecked", "Not checked yet."],
 ];
 const HELP = Object.fromEntries(STATUSES.map(([, p, h]) => [p, h]));
+
+/** Findings from comparing the site's schema.org data with the OSM tags. */
+const FINDINGS = [
+  ["phone_missing", "The website lists a phone number; OSM has none."],
+  ["phone_differs", "The website's phone number doesn't match any phone tag in OSM."],
+  ["opening_hours_missing", "The website publishes opening hours; OSM has none."],
+  ["opening_hours_differ", "The website's opening hours differ from opening_hours in OSM."],
+  ["postcode_differs", "The website's postcode differs from addr:postcode."],
+  ["housenumber_differs", "The website's street address doesn't contain addr:housenumber."],
+  ["site_location_far", "The website's coordinates are over 1 km away, so its data is probably for another branch or the HQ. Not compared."],
+  ["multiple_places", "The page lists several places (e.g. a store finder). Not compared."],
+];
+const FINDING_HELP = Object.fromEntries(FINDINGS);
 const FIXABLE = STATUSES.filter(([s]) => s === "fixable").map(([, p]) => p);
 
 const $ = (id) => document.getElementById(id);
-const HASH_KEYS = ["problem", "key", "domain", "text", "country", "region", "city"];
-const state = { page: 0, problem: "", key: "", domain: "", text: "", country: "", region: "", city: "", hideOk: true };
+const HASH_KEYS = ["problem", "finding", "key", "domain", "text", "country", "region", "city"];
+const state = { page: 0, problem: "", finding: "", key: "", domain: "", text: "", country: "", region: "", city: "", hideOk: true };
 const NONE = "__none__";
 
 let countryNames;
@@ -94,16 +108,21 @@ function osmLink(href, text) {
   return `<a href="${esc(href)}" target="_blank" rel="noopener">${esc(text)}</a>`;
 }
 
-function where({ skipProblem = false, extra = [] } = {}) {
+function where({ skipProblem = false, skipFinding = false, extra = [] } = {}) {
   const clauses = [];
   const params = [];
   if (!skipProblem) {
     if (state.problem) {
       clauses.push("problem = ?");
       params.push(state.problem);
-    } else if (state.hideOk) {
+    } else if (state.hideOk && !state.finding) {
+      // Website-data findings mostly live on links that work, so don't hide "ok" rows then.
       clauses.push("severity <> 'info'");
     }
+  }
+  if (!skipFinding && state.finding) {
+    clauses.push("list_contains(string_split(coalesce(data_findings, ''), ','), ?)");
+    params.push(state.finding);
   }
   if (state.key) {
     clauses.push("key = ?");
@@ -219,6 +238,23 @@ async function loadSummary() {
     rows.map((r) => ({ v: r.problem, n: r.n })),
     state.problem,
   );
+
+  const fw = where({ skipFinding: true, skipProblem: true });
+  const findings = await query(
+    `SELECT f, count(*)::INTEGER AS n FROM (SELECT unnest(string_split(data_findings, ',')) AS f FROM ${R} ${fw.sql ? fw.sql + " AND" : "WHERE"} data_findings IS NOT NULL)
+     GROUP BY f ORDER BY n DESC`,
+    fw.params,
+  );
+  $("findings").innerHTML = findings
+    .map(
+      (r) => `<button class="card${r.f === state.finding ? " active" : ""}" data-sev="data" data-finding="${esc(r.f)}" type="button">
+        <span class="n">${r.n.toLocaleString()}</span>
+        <span class="label">${esc(r.f.replace(/_/g, " "))}</span>
+        <span class="desc">${esc(FINDING_HELP[r.f] ?? "")}</span>
+      </button>`,
+    )
+    .join("");
+  $("findings-section").hidden = !findings.length;
 }
 
 // ---------- table ----------
@@ -232,6 +268,20 @@ function renderRow(r) {
     (r.http_status ? `<span class="detail">HTTP ${r.http_status}${r.redirect_count ? ` after ${r.redirect_count} redirect(s)` : ""}</span>` : "");
   const lands = r.final_url ? `${externalLink(r.final_url)}${r.title ? `<span class="detail">${esc(r.title)}</span>` : ""}` : "";
   const place = [r.city, r.region, r.country_code].filter(Boolean).join(", ");
+  const suggestions = r.data_suggestions ? JSON.parse(r.data_suggestions) : {};
+  const siteData = r.data_findings
+    ? r.data_findings
+        .split(",")
+        .map((f) => `<span class="pill data">${esc(f)}</span>`)
+        .join(" ") +
+      Object.entries(suggestions)
+        .map(([k, v]) => `<span class="detail">add <code>${esc(k)}=${esc(v)}</code></span>`)
+        .join("") +
+      (r.data_findings.includes("phone_differs") && r.site_phone ? `<span class="detail">site phone: ${esc(r.site_phone)}</span>` : "") +
+      (r.data_findings.includes("opening_hours_differ") && r.site_opening_hours ? `<span class="detail">site hours: <code>${esc(r.site_opening_hours)}</code></span>` : "") +
+      (/postcode|housenumber/.test(r.data_findings) && r.site_address ? `<span class="detail">site address: ${esc(r.site_address)}</span>` : "") +
+      (r.site_distance_m != null && r.data_findings.includes("far") ? `<span class="detail">${(r.site_distance_m / 1000).toFixed(1)} km away</span>` : "")
+    : "";
   const josm = `http://127.0.0.1:8111/load_object?objects=${t[0]}${r.osm_id}&relation_members=false`;
   return `<tr>
     <td>${osmLink(`https://www.openstreetmap.org/${t}/${r.osm_id}`, `${t[0]}${r.osm_id}`)}${place ? `<span class="detail">${esc(place)}</span>` : ""}</td>
@@ -240,6 +290,7 @@ function renderRow(r) {
     <td>${problem}</td>
     <td>${lands}</td>
     <td>${r.suggested_value ? `<code>${esc(r.suggested_value)}</code>` : ""}</td>
+    <td>${siteData}</td>
     <td class="edit">${osmLink(`https://www.openstreetmap.org/edit?editor=id&${t}=${r.osm_id}`, "iD")}<a href="${josm}" data-josm>JOSM</a></td>
   </tr>`;
 }
@@ -253,7 +304,7 @@ async function loadTable() {
     `SELECT * FROM ${R} ${w.sql} ORDER BY ${SEV_ORDER}, problem, final_domain, osm_id LIMIT ${PAGE} OFFSET ${state.page * PAGE}`,
     w.params,
   );
-  $("rows").innerHTML = rows.map(renderRow).join("") || `<tr><td colspan="7" class="muted">No matching rows.</td></tr>`;
+  $("rows").innerHTML = rows.map(renderRow).join("") || `<tr><td colspan="8" class="muted">No matching rows.</td></tr>`;
   $("page-info").textContent = `${n.toLocaleString()} rows · page ${state.page + 1} of ${pages.toLocaleString()}`;
   $("prev").disabled = state.page === 0;
   $("next").disabled = state.page + 1 >= pages;
@@ -303,19 +354,30 @@ function saveFile(blob, name) {
 
 async function onBuildJosm() {
   const fixes = [...document.querySelectorAll("input[name=fix]:checked")].map((el) => el.value).filter((p) => FIXABLE.includes(p));
+  const addTags = [...document.querySelectorAll("input[name=add]:checked")].map((el) => el.value);
   const status = $("josm-status");
   const button = $("josm-build");
-  if (!fixes.length) {
+  if (!fixes.length && !addTags.length) {
     status.textContent = "Pick at least one kind of fix.";
     return;
   }
-  // Uses every filter except the problem picker, which the checkboxes replace.
-  const w = where({ skipProblem: true, extra: [`problem IN (${fixes.map(() => "?").join(",")})`, "suggested_value IS NOT NULL"] });
-  const params = [...w.params, ...fixes];
   button.disabled = true;
   try {
-    const rows = await query(`SELECT osm_type, osm_id, key, value, part, suggested_value FROM ${R} ${w.sql}`, params);
-    const { xml, summary } = await buildJosmFile(rows, (msg) => (status.textContent = msg));
+    // Uses every filter except the problem/finding pickers, which the checkboxes replace.
+    let rows = [];
+    if (fixes.length) {
+      const w = where({ skipProblem: true, skipFinding: true, extra: [`problem IN (${fixes.map(() => "?").join(",")})`, "suggested_value IS NOT NULL"] });
+      rows = await query(`SELECT osm_type, osm_id, key, value, part, suggested_value FROM ${R} ${w.sql}`, [...w.params, ...fixes]);
+    }
+    let adds = [];
+    if (addTags.length) {
+      const w = where({ skipProblem: true, skipFinding: true, extra: ["data_suggestions IS NOT NULL"] });
+      for (const r of await query(`SELECT DISTINCT osm_type, osm_id, data_suggestions FROM ${R} ${w.sql}`, w.params)) {
+        const s = JSON.parse(r.data_suggestions);
+        for (const tag of addTags) if (s[tag]) adds.push({ osm_type: r.osm_type, osm_id: r.osm_id, tag, value: s[tag] });
+      }
+    }
+    const { xml, summary } = await buildJosmFile(rows, (msg) => (status.textContent = msg), { adds });
     status.textContent = summary;
     if (xml) saveFile(new Blob([xml], { type: "application/xml" }), `osm-website-fixes-${new Date().toISOString().slice(0, 10)}.osm`);
   } catch (e) {
@@ -363,6 +425,13 @@ $("summary").addEventListener("click", (e) => {
   const card = e.target.closest(".card");
   if (!card) return;
   state.problem = state.problem === card.dataset.problem ? "" : card.dataset.problem;
+  state.page = 0;
+  refresh();
+});
+$("findings").addEventListener("click", (e) => {
+  const card = e.target.closest(".card");
+  if (!card) return;
+  state.finding = state.finding === card.dataset.finding ? "" : card.dataset.finding;
   state.page = 0;
   refresh();
 });

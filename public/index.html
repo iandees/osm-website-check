@@ -25,7 +25,12 @@
       </label>
     </section>
 
-    <section id="summary" aria-label="Problem summary"></section>
+    <section id="summary" class="cards" aria-label="Problem summary"></section>
+
+    <section id="findings-section" hidden>
+      <h2>Compared with the website's own data</h2>
+      <div id="findings" class="cards"></div>
+    </section>
 
     <section class="filters" aria-label="Filters">
       <label>Problem
@@ -54,13 +59,16 @@
         <label><input type="checkbox" name="fix" value="https_available" checked> <code>http://</code> → <code>https://</code></label>
         <label><input type="checkbox" name="fix" value="missing_scheme" checked> add missing scheme</label>
         <label><input type="checkbox" name="fix" value="redirect"> follow same-domain permanent redirects</label>
+        <label><input type="checkbox" name="add" value="phone"> add missing <code>phone</code> from the website</label>
+        <label><input type="checkbox" name="add" value="opening_hours"> add missing <code>opening_hours</code> from the website</label>
         <button id="josm-build" type="button">Build .osm file</button>
       </div>
       <p id="josm-status" class="help" role="status"></p>
       <p class="note">Review the changes in JOSM before uploading. Uploading many of these at once is a
         mechanical edit under OSM's
         <a href="https://wiki.openstreetmap.org/wiki/Automated_Edits_code_of_conduct" target="_blank" rel="noopener">Automated
-        Edits code of conduct</a>. Discuss large batches with the local community first.</p>
+        Edits code of conduct</a>. Discuss large batches with the local community first. Adding data
+        copied from websites is an import in many communities' eyes, so check local norms before uploading those.</p>
     </details>
 
     <div class="table-wrap">
@@ -73,6 +81,7 @@
             <th>Problem</th>
             <th>Lands on</th>
             <th>Suggested</th>
+            <th>Website data</th>
             <th>Edit</th>
           </tr>
         </thead>

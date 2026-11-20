@@ -31,7 +31,8 @@ Each tag value is split on `;` and every part is checked.
 - DNS over HTTPS to `cloudflare-dns.com` for NXDOMAIN and missing addresses, plus the domain's NS records to spot parking nameservers.
 - Follows redirects manually, up to 10 hops, including `<meta http-equiv=refresh>`. Records the full redirect chain.
 - For `http://` URLs, also tries `https://` and suggests the upgrade if it reaches the same site.
-- Reads at most 128 KB of the final page, looking for parking or for-sale pages and gambling/pharma spam (typical of expired domains that were re-registered).
+- Reads at most 512 KB of the final page, looking for parking or for-sale pages and gambling/pharma spam (typical of expired domains that were re-registered).
+- On working same-site pages, extracts schema.org place data (JSON-LD and microdata): phone, address, coordinates, and opening hours converted to OSM syntax.
 
 | verdict | meaning |
 |---|---|
@@ -39,6 +40,22 @@ Each tag value is split on `;` and every part is checked.
 | `http_error`, `tls_error`, `connect_error`, `timeout`, `redirect_error`, `offsite_redirect` | warnings: worth a human look |
 | `https_available`, `missing_scheme`, `redirect` | fixable: `suggested_value` changes only scheme/host, never the path |
 | `blocked` | 401/403/429/bot challenge: **inconclusive**, not evidence the link is broken |
+| `not_sampled` | not checked: its domain has more than `--max-per-domain` links, and this one wasn't in the sample |
+
+### Website data vs OSM
+
+On working pages, the Worker extracts schema.org place data from JSON-LD and microdata (`src/shared/structured.ts`): phone, address, coordinates and opening hours. Opening hours are converted to OSM `opening_hours` syntax (`src/shared/hours.ts`).
+
+The export compares that with the OSM object's tags (`src/shared/compare.ts`). Only `website`, `contact:website` and `url` are compared; `brand:website` and `operator:website` describe the organization, not the place.
+
+| finding | meaning |
+|---|---|
+| `phone_missing`, `opening_hours_missing` | the site has it and OSM doesn't (a suggested value is included; phones are formatted as `+CC …`) |
+| `phone_differs`, `opening_hours_differ`, `postcode_differs`, `housenumber_differs` | both have a value and they disagree. Hours are compared by meaning, not text; hours outside the common syntax subset aren't compared. |
+| `site_location_far` | the site's coordinates are more than 1 km away (another branch, or the HQ). Nothing else is compared. |
+| `multiple_places` | the page lists several places (a store finder). Nothing is compared. |
+
+The JOSM panel can optionally add missing `phone` / `opening_hours`. These are off by default, because many communities treat copying website data as an import.
 
 Heuristic lists live in `src/worker/detect.ts`. Extend them when the dashboard shows false negatives.
 
@@ -97,16 +114,36 @@ Open the file in JOSM, review it, and upload. Large batches fall under the [Auto
 
 Useful enqueue flags:
 - `--limit N` for a trial run.
-- `--max-per-domain N` to sample big chains instead of hitting every store page.
 - `--force` to re-check URLs regardless of when they were last checked.
 
 To debug one URL without storing it:
 `curl -H "authorization: Bearer $API_TOKEN" "$WORKER_URL/api/check?url=http%3A%2F%2Fexample.com"`
 
+### Politeness
+
+- **Per-domain spacing:** every fetch, including each redirect hop, first asks a `DomainGate` Durable Object for a slot. There's one instance per registrable domain worldwide, so fetches to a domain are spaced `DOMAIN_INTERVAL_MS` apart (3 s, so 20 a minute) no matter how many consumers run or where.
+  - A check that would wait more than 8 s is re-sent to the queue with a 2–12 minute delay. This doesn't count toward `max_retries`.
+  - Don't swap this for the Workers Rate Limiting binding. That binding is per Cloudflare location, and with consumers spread across locations it let roughly 10× the budget through to a single host.
+- **Emergency brake:** set `HOLD_DOMAINS` in `wrangler.jsonc` (comma-separated registrable domains) and deploy. Queued URLs for those domains are dropped unchecked. Re-enqueue them later with `--force`.
+- **Sampling big domains:** `extract` caps each registrable domain at `--max-per-domain` URLs (default 200; `0` disables). Belgium has 12k links to the Flemish heritage inventory, which would take about 20 hours at 20 fetches a minute.
+  - The sample is chosen by a hash of each URL, so it's stable across re-extracts.
+  - Left-out URLs go to `data/<region>/sampled-out.txt` and show as `not_sampled` in the report.
+  - A URL that already has a result keeps it.
+
+### Regions
+
+Extract each region into its own directory. `npm run export` merges every `data/<region>/` into one report and keeps a single copy of objects that appear in overlapping extracts.
+
+```sh
+npm run extract -- https://download.geofabrik.de/europe/belgium/belgium-latest.osm.pbf --out data/belgium
+npm run enqueue -- data/belgium/urls.txt
+npm run export                         # all regions; or: npm run export -- data/belgium data/delaware
+```
+
 ### Going to planet
 
 - Use `planet-latest.osm.pbf`. `osmium tags-filter` drops the file to a small fraction of the planet before anything else runs. Expect a few million unique URLs.
-- Throughput is set by the queue consumer's `max_concurrency` (start at 10) × 3 URLs in flight per invocation. Raise it gradually and watch the `blocked` and `timeout` rates.
+- Throughput is set by the queue consumer's `max_concurrency` (200 now) × 3 URLs in flight per invocation, capped per domain by the gate. Watch the `timeout` rate grouped by domain. A cluster of timeouts on one host means it's struggling: hold it.
 - `wrangler r2 object put` tops out around 300 MB. If the planet report is bigger, upload it with an S3-compatible client (rclone or the aws CLI) against R2.
 
 ### Local development

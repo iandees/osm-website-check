@@ -1,14 +1,24 @@
-import { checkUrl, type CheckResult } from "./check";
+import { checkUrl, RateLimitedError, type CheckOptions, type CheckResult } from "./check";
+import { registrableDomain } from "../shared/url";
+import type { DomainGate } from "./gate";
+
+export { DomainGate } from "./gate";
 
 export interface Env {
   DB: D1Database;
   QUEUE: Queue<CheckMessage>;
   BUCKET: R2Bucket;
   ASSETS: Fetcher;
+  /** Global per-registrable-domain request spacing (one Durable Object per domain). */
+  DOMAIN_GATE: DurableObjectNamespace<DomainGate>;
+  /** Minimum milliseconds between fetches to one registrable domain. */
+  DOMAIN_INTERVAL_MS: string;
   API_TOKEN: string;
   USER_AGENT: string;
   FETCH_TIMEOUT_MS: string;
   RECHECK_DAYS: string;
+  /** Comma-separated registrable domains to drop from the queue unchecked (emergency brake). */
+  HOLD_DOMAINS?: string;
 }
 
 export interface CheckMessage {
@@ -121,13 +131,13 @@ async function handleReport(req: Request, env: Env): Promise<Response> {
 
 const UPSERT = `INSERT OR REPLACE INTO results
   (url, checked_at, verdict, detail, http_status, final_url, final_domain, redirect_count, chain,
-   https_ok, https_final_url, suggested_url, title, nameservers)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+   https_ok, https_final_url, suggested_url, title, nameservers, structured)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
 function bindResult(stmt: D1PreparedStatement, r: CheckResult): D1PreparedStatement {
   return stmt.bind(
     r.url, r.checked_at, r.verdict, r.detail, r.http_status, r.final_url, r.final_domain, r.redirect_count,
-    r.chain, r.https_ok, r.https_final_url, r.suggested_url, r.title, r.nameservers,
+    r.chain, r.https_ok, r.https_final_url, r.suggested_url, r.title, r.nameservers, r.structured,
   );
 }
 
@@ -155,14 +165,39 @@ export default {
   },
 
   async queue(batch: MessageBatch<CheckMessage>, env: Env): Promise<void> {
-    const opts = options(env);
+    const opts: CheckOptions = {
+      ...options(env),
+      allowFetch: async (domain) => {
+        const gate = env.DOMAIN_GATE.get(env.DOMAIN_GATE.idFromName(domain));
+        const r = await gate.acquire(Number(env.DOMAIN_INTERVAL_MS || "3000"), 8000);
+        if ("retryAfterMs" in r) return false;
+        if (r.waitMs > 0) await new Promise((res) => setTimeout(res, r.waitMs));
+        return true;
+      },
+    };
+    const hold = new Set((env.HOLD_DOMAINS ?? "").split(",").map((d) => d.trim().toLowerCase()).filter(Boolean));
+    const todo = batch.messages.filter((msg) => {
+      const d = registrableDomain(msg.body.url);
+      if (d && hold.has(d)) {
+        msg.ack(); // dropped unchecked; re-enqueue later once throttling allows
+        return false;
+      }
+      return true;
+    });
     const done: { msg: Message<CheckMessage>; result: CheckResult }[] = [];
     // Workers allow 6 simultaneous outbound connections per invocation; each check
     // runs the http and https variants in parallel, so 3 checks at a time saturates it.
-    await pool(batch.messages, 3, async (msg) => {
+    await pool(todo, 3, async (msg) => {
       try {
         done.push({ msg, result: await checkUrl(msg.body.url, opts) });
       } catch (e) {
+        if (e instanceof RateLimitedError) {
+          // Re-send as a fresh delayed message instead of retry(), so waiting for a busy domain
+          // doesn't use up max_retries and land the URL in the DLQ. Random spread avoids herds.
+          await env.QUEUE.send(msg.body, { delaySeconds: 120 + Math.floor(Math.random() * 600) });
+          msg.ack();
+          return;
+        }
         console.error("check failed", msg.body.url, e);
         msg.retry({ delaySeconds: 60 });
       }

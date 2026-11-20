@@ -39,7 +39,7 @@ a { color: var(--accent); }
 .muted { color: var(--muted); }
 footer { padding: 24px 16px; font-size: 12px; }
 
-#summary { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; margin: 16px 0; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; margin: 16px 0; }
 .card {
   background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--info);
   border-radius: 6px; padding: 8px 10px; cursor: pointer; text-align: left; color: inherit; font: inherit;
@@ -47,6 +47,7 @@ footer { padding: 24px 16px; font-size: 12px; }
 .card[data-sev="error"] { border-left-color: var(--error); }
 .card[data-sev="warning"] { border-left-color: var(--warning); }
 .card[data-sev="fixable"] { border-left-color: var(--fixable); }
+.card[data-sev="data"] { border-left-color: var(--accent); }
 .card.active { outline: 2px solid var(--accent); }
 .card .n { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .card { display: flex; flex-direction: column; gap: 2px; }
@@ -75,6 +76,8 @@ td code { font-size: 12px; }
 .pill.warning { color: var(--warning); }
 .pill.fixable { color: var(--fixable); }
 .pill.info { color: var(--info); }
+.pill.data { color: var(--accent); }
+h2 { font-size: 15px; margin: 16px 0 0; }
 .detail { display: block; color: var(--muted); font-size: 12px; }
 .edit a { margin-right: 6px; white-space: nowrap; }
 .pager { display: flex; gap: 12px; align-items: center; justify-content: center; margin: 12px 0; }

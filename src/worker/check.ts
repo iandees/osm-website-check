@@ -7,6 +7,7 @@ import {
   extractTitle,
   extractMetaRefresh,
 } from "./detect";
+import { extractStructured } from "../shared/structured";
 
 export type Verdict =
   | "ok"
@@ -45,6 +46,8 @@ export interface CheckResult {
   suggested_url: string | null;
   title: string | null;
   nameservers: string | null;
+  /** JSON: schema.org place data found on the page ({...SitePlace, candidates}), or null. */
+  structured: string | null;
 }
 
 export interface CheckOptions {
@@ -52,6 +55,15 @@ export interface CheckOptions {
   timeoutMs: number;
   maxHops?: number;
   maxBodyBytes?: number;
+  /** Per-domain politeness gate, consulted before every fetch (including redirect hops). */
+  allowFetch?: (domain: string) => Promise<boolean>;
+}
+
+/** Thrown when a domain is over its request budget; the caller should retry the whole check later. */
+export class RateLimitedError extends Error {
+  constructor(public domain: string) {
+    super(`rate limited: ${domain}`);
+  }
 }
 
 type FetchError = "tls_error" | "connect_error" | "timeout" | "redirect_error";
@@ -162,6 +174,11 @@ async function followChain(start: string, opts: CheckOptions): Promise<ChainOutc
       return { chain, finalUrl: current, status: null, error: "redirect_error", errorDetail: "redirect_to_ip", html: null, blocked: false };
     }
 
+    if (opts.allowFetch) {
+      const domain = registrableDomain(current) ?? new URL(current).hostname;
+      if (!(await opts.allowFetch(domain))) throw new RateLimitedError(domain);
+    }
+
     let res: Response;
     try {
       res = await fetch(current, {
@@ -212,7 +229,7 @@ async function followChain(start: string, opts: CheckOptions): Promise<ChainOutc
     const ctype = res.headers.get("content-type") ?? "";
     let html: string | null = null;
     if (res.status < 400 && (ctype.includes("html") || ctype === "")) {
-      html = await readLimited(res, opts.maxBodyBytes ?? 128 * 1024);
+      html = await readLimited(res, opts.maxBodyBytes ?? 512 * 1024);
       const refresh = extractMetaRefresh(html);
       if (refresh) {
         try {
@@ -272,6 +289,7 @@ export async function checkUrl(url: string, opts: CheckOptions): Promise<CheckRe
     suggested_url: null,
     title: null,
     nameservers: null,
+    structured: null,
   };
 
   let u: URL;
@@ -351,6 +369,15 @@ export async function checkUrl(url: string, opts: CheckOptions): Promise<CheckRe
     result.verdict = "redirect";
   } else {
     result.verdict = "ok";
+  }
+
+  if ((result.verdict === "ok" || result.verdict === "redirect") && effective.html) {
+    try {
+      const sd = extractStructured(effective.html);
+      if (sd.place) result.structured = JSON.stringify({ ...sd.place, candidates: sd.candidates });
+    } catch (e) {
+      console.error("structured data extraction failed", url, e);
+    }
   }
 
   if (result.verdict === "ok" || result.verdict === "redirect") {

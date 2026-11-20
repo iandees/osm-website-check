@@ -2,22 +2,22 @@
  * Push unique URLs to the Worker, which queues them for checking.
  *
  *   WORKER_URL=https://osm-website-checker.<you>.workers.dev API_TOKEN=... \
- *     npm run enqueue -- [data/urls.txt] [--limit N] [--max-per-domain N] [--force]
+ *     npm run enqueue -- [data/urls.txt] [--limit N] [--force]
+ *
+ * Per-domain sampling happens in `extract` (--max-per-domain), so urls.txt is already sampled.
  *
  * URLs are shuffled so no single site gets hammered, and the Worker skips any URL
  * checked within RECHECK_DAYS unless --force is given — so re-running resumes.
  */
 import { readFileSync } from "node:fs";
-import { registrableDomain } from "../src/shared/url";
 
 const args = process.argv.slice(2);
-const file = args.find((a: string) => !a.startsWith("--") && !/^\d+$/.test(a)) ?? "data/urls.txt";
+const file = args.find((a: string) => !a.startsWith("--") && !/^\d+$/.test(a)) ?? "data/urls.txt"; // e.g. data/belgium/urls.txt
 const flag = (name: string) => {
   const i = args.indexOf(name);
   return i >= 0 ? Number(args[i + 1]) : undefined;
 };
 const limit = flag("--limit");
-const maxPerDomain = flag("--max-per-domain");
 const force = args.includes("--force");
 
 const WORKER_URL = process.env.WORKER_URL;
@@ -35,15 +35,6 @@ for (let i = urls.length - 1; i > 0; i--) {
   [urls[i], urls[j]] = [urls[j], urls[i]];
 }
 
-if (maxPerDomain) {
-  const counts = new Map<string, number>();
-  urls = urls.filter((u) => {
-    const d = registrableDomain(u) ?? u;
-    const n = counts.get(d) ?? 0;
-    counts.set(d, n + 1);
-    return n < maxPerDomain;
-  });
-}
 if (limit) urls = urls.slice(0, limit);
 
 const CHUNK = 1000;

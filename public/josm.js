@@ -101,19 +101,24 @@ function elementXml(type, el, modified) {
 }
 
 /**
- * rows: [{osm_type, osm_id, key, value, part, suggested_value}] from the report.
+ * rows: [{osm_type, osm_id, key, value, part, suggested_value}] from the report (URL fixes).
+ * adds: [{osm_type, osm_id, tag, value}] tags to add, applied only if the tag is still absent.
  * Returns {xml, summary}; xml is null when there is nothing to write.
  */
-export async function buildJosmFile(rows, onProgress = () => {}, { fetchImpl = fetch } = {}) {
-  // object -> key -> {value, fixes: Map(part -> replacement)}
+export async function buildJosmFile(rows, onProgress = () => {}, { fetchImpl = fetch, adds = [] } = {}) {
+  // object -> {keys: key -> {value, fixes: Map(part -> replacement)}, adds: Map(tag -> value)}
   const wanted = new Map();
+  const entry = (type, osmId) => {
+    const id = `${type}/${osmId}`;
+    if (!wanted.has(id)) wanted.set(id, { type, id: Number(osmId), keys: new Map(), adds: new Map() });
+    return wanted.get(id);
+  };
   for (const r of rows) {
-    const id = `${r.osm_type}/${r.osm_id}`;
-    if (!wanted.has(id)) wanted.set(id, { type: r.osm_type, id: Number(r.osm_id), keys: new Map() });
-    const keys = wanted.get(id).keys;
+    const keys = entry(r.osm_type, r.osm_id).keys;
     if (!keys.has(r.key)) keys.set(r.key, { value: r.value, fixes: new Map() });
     keys.get(r.key).fixes.set(Number(r.part), r.suggested_value);
   }
+  for (const a of adds) entry(a.osm_type, a.osm_id).adds.set(a.tag, a.value);
   if (!wanted.size) return { xml: null, summary: "No fixable rows match the current filters." };
   if (wanted.size > MAX_OBJECTS) {
     return {
@@ -148,6 +153,16 @@ export async function buildJosmFile(rows, onProgress = () => {}, { fetchImpl = f
         tagChanges++;
         modified[w.type].add(w.id);
       }
+    }
+    for (const [tag, value] of w.adds) {
+      el.tags ??= {};
+      if (el.tags[tag] !== undefined) {
+        stale++;
+        continue;
+      }
+      el.tags[tag] = value;
+      tagChanges++;
+      modified[w.type].add(w.id);
     }
   }
 
