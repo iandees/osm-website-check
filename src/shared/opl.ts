@@ -6,6 +6,8 @@ export interface OplObject {
   tags: Record<string, string>;
   lon: number | null;
   lat: number | null;
+  /** Relation members (type + ref only; roles are ignored). */
+  members?: { type: "node" | "way" | "relation"; ref: number }[];
 }
 
 const TYPES = { n: "node", w: "way", r: "relation" } as const;
@@ -33,6 +35,11 @@ export function parseOplLine(line: string): OplObject | null {
     } else if (k === "x" && v) obj.lon = Number(v);
     else if (k === "y" && v) obj.lat = Number(v);
     else if (k === "N") nodes = v;
+    else if (k === "M" && obj.type === "relation") {
+      obj.members = v
+        ? v.split(",").map((m) => ({ type: TYPES[m[0] as keyof typeof TYPES], ref: Number(m.slice(1, m.indexOf("@"))) }))
+        : [];
+    }
   }
 
   // Ways from `osmium add-locations-to-ways` carry inline node coordinates: n1x1.0y2.0,n2x...

@@ -11,7 +11,8 @@
     "deploy": "wrangler deploy",
     "migrate": "wrangler d1 migrations apply osm-website-checker --remote",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "admin": "tsx scripts/admin.ts"
   },
   "dependencies": {
     "tldts": "^7.0.19"

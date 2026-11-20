@@ -50,7 +50,12 @@ describe("parseOplLine", () => {
     const o = parseOplLine("w9 Twebsite=a.com Nn1x0y0,n2x2y4")!;
     expect(o).toMatchObject({ type: "way", id: 9, lon: 1, lat: 2 });
   });
-  it("handles relations without location", () => expect(parseOplLine("r5 Turl=x Mw1@outer")).toMatchObject({ type: "relation", lon: null }));
+  it("parses relation members", () =>
+    expect(parseOplLine("r5 Turl=x Mw1@outer,n2@,r3@sub%20%area")).toMatchObject({
+      type: "relation",
+      lon: null,
+      members: [{ type: "way", ref: 1 }, { type: "node", ref: 2 }, { type: "relation", ref: 3 }],
+    }));
 });
 
 describe("detect", () => {

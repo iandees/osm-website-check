@@ -20,6 +20,7 @@ const localR2 = args.includes("--local"); // upload to wrangler dev's local R2 i
 const resultsPath = join(outDir, "results.ndjson");
 const tagsPath = join(outDir, "tags.ndjson");
 const reportPath = join(outDir, "report.parquet");
+const adminPath = join(outDir, "admin.parquet");
 
 if (!existsSync(tagsPath)) {
   console.error(`${tagsPath} not found — run \`npm run extract\` first`);
@@ -62,8 +63,12 @@ CREATE TEMP TABLE r AS SELECT * FROM read_json('${resultsPath}', format='newline
   final_url: 'VARCHAR', final_domain: 'VARCHAR', redirect_count: 'INTEGER', chain: 'VARCHAR', https_ok: 'INTEGER',
   https_final_url: 'VARCHAR', suggested_url: 'VARCHAR', title: 'VARCHAR', nameservers: 'VARCHAR'});
 
+${existsSync(adminPath)
+  ? `CREATE TEMP TABLE a AS SELECT * FROM '${adminPath}';`
+  : `CREATE TEMP TABLE a (osm_type VARCHAR, osm_id BIGINT, country_code VARCHAR, country_name VARCHAR, region VARCHAR, city VARCHAR);`}
+
 CREATE TEMP TABLE j AS
-SELECT t.*, r.* EXCLUDE (url),
+SELECT t.*, a.country_code, a.country_name, a.region, a.city, r.* EXCLUDE (url),
   CASE
     WHEN t.url IS NULL THEN coalesce(split_part(t.issues, ',', 1), 'invalid')
     WHEN r.verdict IS NULL THEN CASE WHEN t.issues LIKE '%missing_scheme%' THEN 'missing_scheme' ELSE 'unchecked' END
@@ -73,7 +78,7 @@ SELECT t.*, r.* EXCLUDE (url),
     WHEN r.suggested_url IS NOT NULL THEN 'redirect'
     ELSE 'ok'
   END AS problem
-FROM t LEFT JOIN r USING (url);
+FROM t LEFT JOIN r USING (url) LEFT JOIN a USING (osm_type, osm_id);
 
 COPY (
   SELECT * EXCLUDE (suggested_url),
@@ -91,7 +96,8 @@ COPY (
       END
     END AS suggested_value
   FROM j
-  ORDER BY severity, problem, final_domain, osm_type, osm_id
+  -- Geographic sort lets DuckDB-WASM skip row groups when the dashboard filters by place.
+  ORDER BY country_code, region, city, severity, problem, final_domain, osm_type, osm_id
 ) TO '${reportPath}' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 50000);
 
 SELECT severity, problem, count(*) AS n FROM '${reportPath}' GROUP BY ALL ORDER BY severity, n DESC;

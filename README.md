@@ -2,9 +2,11 @@
 
 Finds broken, hijacked, parked, and upgradeable `website`-style tags in OpenStreetMap.
 
-- **Local:** extracts URL tags from a `.osm.pbf` with osmium, validates syntax, and dedupes URLs.
+- **Local:** extracts URL tags from a `.osm.pbf` with osmium, validates syntax, and dedupes URLs. Each object is also placed in a country, region and city using OSM admin boundaries.
 - **Cloudflare Worker:** checks each URL from Cloudflare's network (not your IP) via a Queue, and stores results in D1.
 - **Dashboard:** a static page on the same Worker that queries a Parquet report in R2 using DuckDB-WASM.
+  - Drill down by country, region and city. The filter state lives in the URL hash, so a view can be shared.
+  - Export the obvious fixes as a JOSM-ready `.osm` file.
 
 ```
 region.osm.pbf ──extract──▶ data/tags.ndjson + data/urls.txt
@@ -61,11 +63,37 @@ Then set `USER_AGENT` in `wrangler.jsonc` to point at your deployed `/about.html
 export WORKER_URL=https://osm-website-checker.<subdomain>.workers.dev
 export API_TOKEN=...
 
-npm run extract -- data/delaware-latest.osm.pbf     # ~1s for Delaware
+npm run extract -- https://download.geofabrik.de/north-america/us/delaware/delaware-latest.osm.pbf
 npm run enqueue                                     # re-runnable; skips URLs checked in last RECHECK_DAYS
 npx wrangler queues info osm-website-checks         # watch the backlog drain
 npm run export                                      # builds data/report.parquet and uploads to R2
 ```
+
+`extract` takes a local file or a URL. A URL is downloaded to `data/download.osm.pbf`, filtered once, and then deleted (pass `--keep-input` to keep it). True piping isn't possible: `osmium tags-filter` reads its input twice to collect the nodes and ways that matching objects reference.
+
+### Places (country / region / city)
+
+`extract` also builds polygons from `boundary=administrative` relations in the same file. It then places every object with a point-in-polygon join (DuckDB spatial) and writes `data/admin.parquet`.
+
+| Column | Boundary used |
+|---|---|
+| country | `admin_level=2` |
+| region | `admin_level=4` (state / province) |
+| city | `admin_level=8` (municipality) |
+
+These levels mean slightly different things in different countries; see the [admin_level table](https://wiki.openstreetmap.org/wiki/Tag:boundary%3Dadministrative#admin_level).
+
+A regional extract usually lacks the complete country polygon. In that case the country code falls back to the region's `ISO3166-2` prefix (e.g. `US-DE` → `US`). To use boundaries from a different file, pass `--boundaries other.osm.pbf`. Run `npm run admin -- <pbf>` to redo just this step.
+
+### Fixing in JOSM
+
+The dashboard's **Fix in JOSM** panel builds an `.osm` file for everything matching the current filters. You choose which fixes to include: `https_available`, `missing_scheme`, and optionally `redirect`.
+
+1. It fetches the current version of each object from the OSM API. Ways come with their nodes, so JOSM loads them as complete objects.
+2. It applies a fix only if the tag still has the exact value the report saw.
+3. It marks changed objects `action="modify"`.
+
+Open the file in JOSM, review it, and upload. Large batches fall under the [Automated Edits code of conduct](https://wiki.openstreetmap.org/wiki/Automated_Edits_code_of_conduct). The panel refuses more than 5,000 objects at a time; narrow the filters by place.
 
 Useful enqueue flags:
 - `--limit N` for a trial run.

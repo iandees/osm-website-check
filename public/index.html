@@ -13,6 +13,18 @@
   </header>
 
   <main>
+    <section class="filters" aria-label="Place">
+      <label>Country
+        <select id="f-country"><option value="">All countries</option></select>
+      </label>
+      <label>Region
+        <select id="f-region" disabled><option value="">All regions</option></select>
+      </label>
+      <label>City
+        <select id="f-city" disabled><option value="">All cities</option></select>
+      </label>
+    </section>
+
     <section id="summary" aria-label="Problem summary"></section>
 
     <section class="filters" aria-label="Filters">
@@ -32,7 +44,24 @@
       <button id="download" type="button">Download CSV</button>
     </section>
 
-    <p id="problem-help" class="help"></p>
+    <details class="josm">
+      <summary>Fix in JOSM</summary>
+      <p>Builds an <code>.osm</code> file you can open in JOSM. It covers every object matching the
+        current filters (place, key, domain, search) and applies the fixes below. Current object
+        versions are fetched from the OSM API, and a tag is changed only if it still has the value
+        this report saw.</p>
+      <div class="fix-options">
+        <label><input type="checkbox" name="fix" value="https_available" checked> <code>http://</code> → <code>https://</code></label>
+        <label><input type="checkbox" name="fix" value="missing_scheme" checked> add missing scheme</label>
+        <label><input type="checkbox" name="fix" value="redirect"> follow same-domain permanent redirects</label>
+        <button id="josm-build" type="button">Build .osm file</button>
+      </div>
+      <p id="josm-status" class="help" role="status"></p>
+      <p class="note">Review the changes in JOSM before uploading. Uploading many of these at once is a
+        mechanical edit under OSM's
+        <a href="https://wiki.openstreetmap.org/wiki/Automated_Edits_code_of_conduct" target="_blank" rel="noopener">Automated
+        Edits code of conduct</a>. Discuss large batches with the local community first.</p>
+    </details>
 
     <div class="table-wrap">
       <table>
