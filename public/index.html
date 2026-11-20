@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OSM Website Checker</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>OSM Website Checker</h1>
+    <p id="meta" class="muted">Loading report…</p>
+  </header>
+
+  <main>
+    <section id="summary" aria-label="Problem summary"></section>
+
+    <section class="filters" aria-label="Filters">
+      <label>Problem
+        <select id="f-problem"><option value="">All problems</option></select>
+      </label>
+      <label>Key
+        <select id="f-key"><option value="">All keys</option></select>
+      </label>
+      <label>Domain contains
+        <input id="f-domain" type="search" placeholder="example.com">
+      </label>
+      <label>Name / value contains
+        <input id="f-text" type="search" placeholder="search">
+      </label>
+      <label class="check"><input id="f-hide-ok" type="checkbox" checked> Hide ok / info</label>
+      <button id="download" type="button">Download CSV</button>
+    </section>
+
+    <p id="problem-help" class="help"></p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Object</th>
+            <th>Name</th>
+            <th>Tag</th>
+            <th>Problem</th>
+            <th>Lands on</th>
+            <th>Suggested</th>
+            <th>Edit</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+
+    <nav class="pager">
+      <button id="prev" type="button">← Prev</button>
+      <span id="page-info"></span>
+      <button id="next" type="button">Next →</button>
+    </nav>
+  </main>
+
+  <footer class="muted">
+    Data © OpenStreetMap contributors, ODbL. <a href="about.html">About this checker</a>.
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

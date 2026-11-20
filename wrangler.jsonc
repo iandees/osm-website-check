@@ -1,0 +1,42 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "osm-website-checker",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-11-01",
+  "observability": { "enabled": true },
+  "limits": { "cpu_ms": 30000 },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/data/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "osm-website-checker",
+      "database_id": "839372eb-95bf-461f-adce-41913ba01481",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "osm-website-checker" }],
+  "queues": {
+    "producers": [{ "binding": "QUEUE", "queue": "osm-website-checks" }],
+    "consumers": [
+      {
+        "queue": "osm-website-checks",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_retries": 3,
+        // Raise gradually once results look sane; this caps total outbound rate.
+        "max_concurrency": 10,
+        "dead_letter_queue": "osm-website-checks-dlq"
+      }
+    ]
+  },
+  "vars": {
+    // Identify the bot honestly with a page explaining what it is.
+    "USER_AGENT": "OSMWebsiteChecker/0.1 (+https://osm-website-checker.93b6cf.workers.dev/about.html)",
+    "FETCH_TIMEOUT_MS": "15000",
+    "RECHECK_DAYS": "30"
+  }
+}
