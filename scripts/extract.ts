@@ -2,10 +2,11 @@
  * Extract URL-ish tags from an OSM PBF.
  *
  *   npm run extract -- <region.osm.pbf | https://…/region.osm.pbf> [--out data]
- *                      [--boundaries other.osm.pbf] [--no-admin] [--keep-input] [--max-per-domain 200]
+ *                      [--boundaries other.osm.pbf] [--no-admin] [--download] [--keep-input] [--max-per-domain 200]
  *
- * A URL is downloaded to <out>/download.osm.pbf, filtered once, then deleted (unless
- * --keep-input). osmium can't filter from a pipe without dropping way/relation geometry.
+ * A URL is streamed (see stream.ts): up to three passes over the download, keeping only small
+ * filtered files, so even the planet needs no disk for the input. --download instead saves
+ * the file to <out>/download.osm.pbf (one download, needs disk), deleted unless --keep-input.
  *
  * Writes:
  *   data/tags.ndjson   one row per (object, tag, ;-separated part) with syntax issues
@@ -22,6 +23,7 @@ import { parseOplLine } from "../src/shared/opl";
 import { ADMIN_FILTERS, assignAdmin } from "./admin";
 import { OSM_COMPARE_KEYS } from "../src/shared/compare";
 import { sampleByDomain } from "../src/shared/sample";
+import { streamFilter } from "./stream";
 
 const args = process.argv.slice(2);
 const input = args.find((a: string, i: number) => !a.startsWith("--") && !["--out", "--boundaries", "--max-per-domain"].includes(args[i - 1]));
@@ -31,12 +33,13 @@ const bIdx = args.indexOf("--boundaries");
 const boundarySource = bIdx >= 0 ? args[bIdx + 1] : undefined;
 const skipAdmin = args.includes("--no-admin");
 const keepInput = args.includes("--keep-input");
+const download = args.includes("--download") || keepInput;
 // Domains with thousands of links (heritage registers, store locators) are sampled rather than
 // crawled exhaustively; 0 disables sampling.
 const mpdIdx = args.indexOf("--max-per-domain");
 const maxPerDomain = mpdIdx >= 0 ? Number(args[mpdIdx + 1]) : 200;
 if (!input) {
-  console.error("usage: npm run extract -- <input.osm.pbf | url> [--out data] [--boundaries other.osm.pbf] [--no-admin] [--keep-input] [--max-per-domain 200]");
+  console.error("usage: npm run extract -- <input.osm.pbf | url> [--out data] [--boundaries other.osm.pbf] [--no-admin] [--download] [--keep-input] [--max-per-domain 200]");
   process.exit(1);
 }
 mkdirSync(outDir, { recursive: true });
@@ -53,18 +56,22 @@ const combined = join(outDir, "combined.osm.pbf");
 const filtered = join(outDir, "filtered.osm.pbf");
 const located = join(outDir, "located.osm.pbf");
 const filters = [...OSMIUM_FILTERS, ...(skipAdmin || boundarySource ? [] : ADMIN_FILTERS)];
-// tags-filter reads its input twice (to pull in nodes/ways referenced by matches), so it
-// can't consume a pipe; a URL is downloaded to a temp file that's deleted afterwards.
-let source = input;
-const downloaded = /^https?:\/\//.test(input);
-if (downloaded) {
-  source = join(outDir, "download.osm.pbf");
-  run("curl", ["-fL", "--progress-bar", "-o", source, input]);
-}
-try {
-  run("osmium", ["tags-filter", source, ...filters, "-o", combined, "--overwrite", "--progress"]);
-} finally {
-  if (downloaded && !keepInput) rmSync(source, { force: true });
+const isUrl = /^https?:\/\//.test(input);
+if (isUrl && !download) {
+  // Default for URLs: stream it (up to 3 passes), never storing the full file. See stream.ts.
+  await streamFilter(input, filters, combined, outDir);
+} else {
+  // Local file, or --download: tags-filter reads the file twice, so a URL is saved first.
+  let source = input;
+  if (isUrl) {
+    source = join(outDir, "download.osm.pbf");
+    run("curl", ["-fL", "--progress-bar", "-o", source, input]);
+  }
+  try {
+    run("osmium", ["tags-filter", source, ...filters, "-o", combined, "--overwrite", "--progress"]);
+  } finally {
+    if (isUrl && !keepInput) rmSync(source, { force: true });
+  }
 }
 run("osmium", ["tags-filter", combined, ...OSMIUM_FILTERS, "-o", filtered, "--overwrite"]);
 run("osmium", ["add-locations-to-ways", filtered, "-o", located, "--overwrite", "--ignore-missing-nodes"]);

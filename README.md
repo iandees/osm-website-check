@@ -86,7 +86,12 @@ npx wrangler queues info osm-website-checks         # watch the backlog drain
 npm run export                                      # builds data/report.parquet and uploads to R2
 ```
 
-`extract` takes a local file or a URL. A URL is downloaded to `data/download.osm.pbf`, filtered once, and then deleted (pass `--keep-input` to keep it). True piping isn't possible: `osmium tags-filter` reads its input twice to collect the nodes and ways that matching objects reference.
+`extract` takes a local file or a URL. A URL is **streamed**: the input is read up to three times straight from the download and never stored.
+1. `tags-filter -R` keeps the matching objects.
+2. `osmium getid` fetches the nodes and member ways those objects reference.
+3. `osmium getid` fetches the nodes of those member ways.
+
+The extra passes exist because a way's coordinates live on its untagged nodes, which come earlier in the file than the way itself. Missing references are found with `osmium check-refs`, which scales to the planet. The cost is about 3× the download size in bandwidth; disk holds only the small filtered files. Pass `--download` to save the file once instead (needs disk; deleted afterwards unless `--keep-input`).
 
 ### Places (country / region / city)
 
@@ -142,7 +147,7 @@ npm run export                         # all regions; or: npm run export -- data
 
 ### Going to planet
 
-- Use `planet-latest.osm.pbf`. `osmium tags-filter` drops the file to a small fraction of the planet before anything else runs. Expect a few million unique URLs.
+- Stream the planet straight from a mirror, e.g. `npm run extract -- https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf --out ~/osm-data/planet`. That's about 3 × 85 GB of download and little disk. Expect a few million unique URLs.
 - Throughput is set by the queue consumer's `max_concurrency` (200 now) × 3 URLs in flight per invocation, capped per domain by the gate. Watch the `timeout` rate grouped by domain. A cluster of timeouts on one host means it's struggling: hold it.
 - `wrangler r2 object put` tops out around 300 MB. If the planet report is bigger, upload it with an S3-compatible client (rclone or the aws CLI) against R2.
 
