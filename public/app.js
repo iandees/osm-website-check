@@ -1,10 +1,11 @@
 import * as duckdb from "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.29.0/+esm";
-import { buildJosmFile } from "./josm.js";
+import { buildJosmFile, MAX_OBJECTS } from "./josm.js";
 
 // NOTE: DuckDB-WASM 1.29 bundles DuckDB 1.1 — test new SQL against that version, not a newer CLI.
 
 const PAGE = 100;
-const R = "'report.parquet'";
+/** The table queries run against: the index, plus the search columns once they're loaded. */
+let R = "report";
 const SEV_ORDER = "CASE severity WHEN 'error' THEN 0 WHEN 'warning' THEN 1 WHEN 'fixable' THEN 2 ELSE 3 END";
 
 /** Every status the report can contain, in display order, with a one-line explanation. */
@@ -71,21 +72,130 @@ function countryLabel(code, name) {
 
 // ---------- DuckDB ----------
 
-// Precomputed header totals; fetched alongside the DuckDB download so the header fills in first.
-const metaPromise = fetch("data/report-meta.json")
-  .then((r) => (r.ok ? r.json() : null))
-  .catch(() => null);
+// The dashboard reads three files written by `npm run export`, all in rid order (row n is rid n):
+//   report-index.parquet   filter/count columns for every row; downloaded whole and queried in memory
+//   report-search.parquet  name/host/final_domain; downloaded the first time a search box is used
+//   report-rows.bin        full rows, gzipped in blocks of meta.block_size; fetched per page by Range
+// Querying one big parquet over HTTP instead costs a request per column per row group, and
+// DuckDB-WASM makes those one at a time.
+const metaPromise = fetch("data/report-meta.json").then((r) => {
+  if (!r.ok) throw new Error(`report-meta.json: HTTP ${r.status}`);
+  return r.json();
+});
+metaPromise.catch(() => {}); // reported when awaited
 
-setLoading("Starting the query engine…");
-const bundle = await duckdb.selectBundle(duckdb.getJsDelivrBundles());
-const workerUrl = URL.createObjectURL(new Blob([`importScripts("${bundle.mainWorker}");`], { type: "text/javascript" }));
-const db = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), new Worker(workerUrl));
-await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
-URL.revokeObjectURL(workerUrl);
-await db.registerFileURL("report.parquet", new URL("data/report.parquet", location.href).href, duckdb.DuckDBDataProtocol.HTTP, false);
-const conn = await db.connect();
-// Keep the parquet footer between queries instead of re-reading it every time.
-await conn.query("SET enable_object_cache = true");
+/** Download a whole file as bytes, reporting progress in the loading line. */
+async function download(path, label) {
+  const res = await fetch(path);
+  if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
+  const total = Number(res.headers.get("content-length")) || 0;
+  const reader = res.body.getReader();
+  const chunks = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    got += value.length;
+    setLoading(`${label} ${(got / 1e6).toFixed(1)}${total ? ` of ${(total / 1e6).toFixed(1)}` : ""} MB`);
+  }
+  const buf = new Uint8Array(got);
+  let off = 0;
+  for (const c of chunks) {
+    buf.set(c, off);
+    off += c.length;
+  }
+  return buf;
+}
+
+async function startDuckDB() {
+  const bundle = await duckdb.selectBundle(duckdb.getJsDelivrBundles());
+  const workerUrl = URL.createObjectURL(new Blob([`importScripts("${bundle.mainWorker}");`], { type: "text/javascript" }));
+  const db = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), new Worker(workerUrl));
+  await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+  URL.revokeObjectURL(workerUrl);
+  return db;
+}
+
+let db, conn;
+async function boot() {
+  setLoading("Loading the report…");
+  let indexBytes;
+  [db, indexBytes] = await Promise.all([startDuckDB(), download("data/report-index.parquet", "Loading the report…")]);
+  setLoading("Indexing…");
+  await db.registerFileBuffer("report-index.parquet", indexBytes);
+  conn = await db.connect();
+  await conn.query(`CREATE TABLE report AS
+    SELECT (file_row_number + 1)::INTEGER AS rid, * EXCLUDE (file_row_number)
+    FROM read_parquet('report-index.parquet', file_row_number = true)`);
+  await db.dropFile("report-index.parquet");
+}
+
+let searchLoading;
+/** Load the search columns and switch queries over to the joined table. */
+function ensureSearch() {
+  searchLoading ??= (async () => {
+    const bytes = await download("data/report-search.parquet", "Loading names and domains for search…");
+    await db.registerFileBuffer("report-search.parquet", bytes);
+    await conn.query(`CREATE TABLE report_search AS
+      SELECT r.*, s.* EXCLUDE (file_row_number) FROM report r
+      JOIN read_parquet('report-search.parquet', file_row_number = true) s ON s.file_row_number + 1 = r.rid`);
+    await db.dropFile("report-search.parquet");
+    R = "report_search";
+  })();
+  return searchLoading;
+}
+
+// ---------- full rows ----------
+
+const blockCache = new Map(); // block number -> Promise<row[]>
+const BLOCK_CACHE_MAX = 300;
+
+function fetchBlock(meta, b) {
+  if (blockCache.has(b)) return blockCache.get(b);
+  const offset = meta.offsets[b];
+  const p = fetch("data/report-rows.bin", { headers: { range: `bytes=${offset}-${offset + meta.blocks[b] - 1}` } })
+    .then((res) => {
+      if (res.status !== 206) throw new Error(`report-rows.bin: HTTP ${res.status}`);
+      return new Response(res.body.pipeThrough(new DecompressionStream("gzip"))).text();
+    })
+    .then((text) => text.split("\n").filter(Boolean).map((l) => JSON.parse(l)));
+  p.catch(() => blockCache.delete(b));
+  blockCache.set(b, p);
+  if (blockCache.size > BLOCK_CACHE_MAX) blockCache.delete(blockCache.keys().next().value);
+  return p;
+}
+
+/** Full rows for these rids, in the same order. Fetches up to 6 blocks at a time. */
+async function getRows(rids, onProgress) {
+  const meta = await metaPromise;
+  if (!meta.offsets) {
+    meta.offsets = [];
+    let o = 0;
+    for (const len of meta.blocks) {
+      meta.offsets.push(o);
+      o += len;
+    }
+  }
+  const blockOf = (rid) => Math.floor((rid - 1) / meta.block_size);
+  const needed = [...new Set(rids.map(blockOf))];
+  const blocks = new Map();
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(6, needed.length) }, async () => {
+      while (next < needed.length) {
+        const b = needed[next++];
+        blocks.set(b, await fetchBlock(meta, b));
+        onProgress?.(blocks.size, needed.length);
+      }
+    }),
+  );
+  return rids.map((rid) => {
+    const row = blocks.get(blockOf(rid))[(rid - 1) % meta.block_size];
+    if (row?.rid !== rid) throw new Error("report files are out of sync — reload the page");
+    return row;
+  });
+}
 
 async function query(sql, params = []) {
   const stmt = await conn.prepare(sql);
@@ -153,11 +263,11 @@ function where({ skipProblem = false, skipFinding = false, extra = [] } = {}) {
     }
   }
   if (state.domain) {
-    clauses.push("(contains(lower(coalesce(final_domain, '')), ?) OR contains(lower(coalesce(url, '')), ?))");
+    clauses.push("(contains(coalesce(host, ''), ?) OR contains(lower(coalesce(final_domain, '')), ?))");
     params.push(state.domain.toLowerCase(), state.domain.toLowerCase());
   }
   if (state.text) {
-    clauses.push("(contains(lower(coalesce(name, '')), ?) OR contains(lower(value), ?))");
+    clauses.push("(contains(lower(coalesce(name, '')), ?) OR contains(coalesce(host, ''), ?))");
     params.push(state.text.toLowerCase(), state.text.toLowerCase());
   }
   clauses.push(...extra);
@@ -222,11 +332,7 @@ async function loadGeo() {
 // ---------- summary ----------
 
 async function loadMeta() {
-  // Older exports have no meta file; fall back to computing it (reads the whole url column).
-  const m =
-    (await metaPromise) ??
-    (await query(`SELECT count(*)::INTEGER AS tags, count(DISTINCT url)::INTEGER AS urls,
-      count(DISTINCT url) FILTER (WHERE verdict IS NOT NULL)::INTEGER AS checked, max(checked_at) AS last FROM ${R}`))[0];
+  const m = await metaPromise;
   $("meta").textContent =
     `${m.tags.toLocaleString()} tag values · ${m.urls.toLocaleString()} unique URLs · ${m.checked.toLocaleString()} checked` +
     (m.last ? ` · last check ${m.last.slice(0, 10)}` : "");
@@ -319,13 +425,9 @@ async function loadTable() {
   const [{ n }] = await query(`SELECT count(*)::INTEGER AS n FROM ${R} ${w.sql}`, w.params);
   const pages = Math.max(1, Math.ceil(n / PAGE));
   if (state.page >= pages) state.page = pages - 1;
-  // Two steps: find the page's row ids (reads only the filter columns), then fetch just those
-  // rows. The file is sorted by rid, so DuckDB only downloads the row groups they're in;
-  // a single SELECT * ... ORDER BY ... LIMIT would download every column of every row.
+  // rid is the display order; the page's full rows come from their gzip blocks.
   const ids = (await query(`SELECT rid FROM ${R} ${w.sql} ORDER BY rid LIMIT ${PAGE} OFFSET ${state.page * PAGE}`, w.params)).map((r) => r.rid);
-  const rows = ids.length
-    ? await query(`SELECT * FROM ${R} WHERE rid BETWEEN ? AND ? AND rid IN (${ids.join(",")}) ORDER BY rid`, [ids[0], ids.at(-1)])
-    : [];
+  const rows = await getRows(ids);
   $("rows").innerHTML = rows.map(renderRow).join("") || `<tr><td colspan="8" class="muted">No matching rows.</td></tr>`;
   $("page-info").textContent = `${n.toLocaleString()} rows · page ${state.page + 1} of ${pages.toLocaleString()}`;
   $("prev").disabled = state.page === 0;
@@ -338,6 +440,8 @@ async function refresh({ geo = false } = {}) {
   writeHash();
   setLoading("Loading…");
   try {
+    if ((state.domain || state.text) && R !== "report_search") await ensureSearch();
+    if (g !== generation) return;
     if (geo) await loadGeo();
     if (g !== generation) return;
     setLoading("Counting problems…");
@@ -364,7 +468,9 @@ async function downloadCsv() {
   const w = where();
   const cols = ["osm_type", "osm_id", "name", "key", "value", "problem", "severity", "detail", "http_status", "final_url", "suggested_value",
     "country_code", "region", "city", "lat", "lon"];
-  const rows = await query(`SELECT ${cols.join(", ")} FROM ${R} ${w.sql} LIMIT 200000`, w.params);
+  const ids = (await query(`SELECT rid FROM ${R} ${w.sql} ORDER BY rid LIMIT 200000`, w.params)).map((r) => r.rid);
+  const rows = await getRows(ids, (done, total) => setLoading(`Preparing CSV… ${Math.round((100 * done) / total)}%`));
+  setLoading();
   const csv = [cols.join(","), ...rows.map((r) => cols.map((c) => csvCell(r[c])).join(","))].join("\n");
   saveFile(new Blob([csv], { type: "text/csv" }), `osm-website-${state.problem || "all"}.csv`);
 }
@@ -378,6 +484,16 @@ function saveFile(blob, name) {
 }
 
 // ---------- JOSM ----------
+
+/** Full rows for a rid query, refusing up front when there are far too many to edit. */
+async function rowsFor(sql, params, status) {
+  const ids = (await query(sql, params)).map((r) => r.rid);
+  // Each object has at least one row, so this many rows can't fit under the object limit.
+  if (ids.length > MAX_OBJECTS * 4) {
+    throw new Error(`${ids.length.toLocaleString()} rows match — narrow the filters (e.g. pick a region).`);
+  }
+  return getRows(ids, (done, total) => (status.textContent = `Reading report rows… ${done}/${total} blocks`));
+}
 
 async function onBuildJosm() {
   const fixes = [...document.querySelectorAll("input[name=fix]:checked")].map((el) => el.value).filter((p) => FIXABLE.includes(p));
@@ -393,13 +509,13 @@ async function onBuildJosm() {
     // Uses every filter except the problem/finding pickers, which the checkboxes replace.
     let rows = [];
     if (fixes.length) {
-      const w = where({ skipProblem: true, skipFinding: true, extra: [`problem IN (${fixes.map(() => "?").join(",")})`, "suggested_value IS NOT NULL"] });
-      rows = await query(`SELECT osm_type, osm_id, key, value, part, suggested_value FROM ${R} ${w.sql}`, [...w.params, ...fixes]);
+      const w = where({ skipProblem: true, skipFinding: true, extra: [`problem IN (${fixes.map(() => "?").join(",")})`, "fixable"] });
+      rows = await rowsFor(`SELECT rid FROM ${R} ${w.sql}`, [...w.params, ...fixes], status);
     }
     let adds = [];
     if (addTags.length) {
-      const w = where({ skipProblem: true, skipFinding: true, extra: ["data_suggestions IS NOT NULL"] });
-      for (const r of await query(`SELECT DISTINCT osm_type, osm_id, data_suggestions FROM ${R} ${w.sql}`, w.params)) {
+      const w = where({ skipProblem: true, skipFinding: true, extra: ["has_adds"] });
+      for (const r of await rowsFor(`SELECT rid FROM ${R} ${w.sql}`, w.params, status)) {
         const s = JSON.parse(r.data_suggestions);
         for (const tag of addTags) if (s[tag]) adds.push({ osm_type: r.osm_type, osm_id: r.osm_id, tag, value: s[tag] });
       }
@@ -474,11 +590,11 @@ try {
   $("f-domain").value = state.domain;
   $("f-text").value = state.text;
   $("f-hide-ok").checked = state.hideOk;
-  setLoading("Reading the report…");
+  await boot();
   await loadMeta();
   await refresh({ geo: true });
 } catch (e) {
   console.error(e);
   setLoading();
-  $("meta").textContent = "Couldn't load report.parquet — has `npm run export` been run?";
+  $("meta").textContent = `Couldn't load the report (${e.message}) — has \`npm run export\` been run?`;
 }

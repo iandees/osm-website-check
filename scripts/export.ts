@@ -11,7 +11,8 @@
  * Writes data/results.ndjson, data/report.parquet and data/report-meta.json, then uploads both report files to R2.
  */
 import { spawnSync } from "node:child_process";
-import { createReadStream, createWriteStream, existsSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { gzipSync } from "node:zlib";
 import { createInterface } from "node:readline";
 import { compareWithOsm } from "../src/shared/compare";
 import { join } from "node:path";
@@ -26,6 +27,12 @@ const localR2 = args.includes("--local"); // upload to wrangler dev's local R2 i
 const resultsPath = join(outDir, "results.ndjson");
 const reportPath = join(outDir, "report.parquet");
 const metaPath = join(outDir, "report-meta.json");
+const indexPath = join(outDir, "report-index.parquet");
+const searchPath = join(outDir, "report-search.parquet");
+const rowsPath = join(outDir, "report-rows.bin");
+const rowsJsonPath = join(outDir, "report-rows.ndjson");
+/** Rows per gzip block in report-rows.bin. */
+const BLOCK_SIZE = 1000;
 
 const named = args.filter((a, i) => !a.startsWith("--") && args[i - 1] !== "--out");
 const regionDirs: string[] = named.length
@@ -182,14 +189,55 @@ COPY (SELECT count(*)::INTEGER AS tags, count(DISTINCT url)::INTEGER AS urls,
     count(DISTINCT url) FILTER (WHERE verdict IS NOT NULL)::INTEGER AS checked, max(checked_at) AS last
   FROM '${reportPath}') TO '${metaPath}' (FORMAT json);
 
+-- The dashboard's files. All are in rid order, so row n of each is rid n.
+-- Index: every column the dashboard filters or counts on; small enough to download at once.
+COPY (SELECT severity, problem, key, country_code, country_name, region, city, data_findings,
+    suggested_value IS NOT NULL AS fixable, data_suggestions IS NOT NULL AS has_adds
+  FROM '${reportPath}' ORDER BY rid) TO '${indexPath}' (FORMAT parquet, COMPRESSION zstd, COMPRESSION_LEVEL 9);
+-- Search: the text columns behind the domain and text boxes, downloaded on first use.
+COPY (SELECT name, lower(regexp_extract(url, '^[a-z][a-z0-9+.-]*://([^/:?#]+)', 1)) AS host, final_domain
+  FROM '${reportPath}' ORDER BY rid) TO '${searchPath}' (FORMAT parquet, COMPRESSION zstd, COMPRESSION_LEVEL 9);
+-- Full rows, cut into gzip blocks below.
+COPY (SELECT * EXCLUDE (nameservers) FROM '${reportPath}' ORDER BY rid) TO '${rowsJsonPath}' (FORMAT json);
+
 SELECT severity, problem, count(*) AS n FROM '${reportPath}' GROUP BY ALL ORDER BY severity, n DESC;
 SELECT unnest(string_split(data_findings, ',')) AS finding, count(*) AS n FROM '${reportPath}' WHERE data_findings IS NOT NULL GROUP BY 1 ORDER BY n DESC;
 `);
 rmSync(dbPath, { force: true });
 
+// ---- Stage 4: gzip the rows in blocks of BLOCK_SIZE, so the dashboard can fetch one page's
+// rows with a single Range request. Block lengths go in the meta file.
+{
+  const out = createWriteStream(rowsPath);
+  const blocks: number[] = [];
+  let lines: string[] = [];
+  const flush = async () => {
+    if (!lines.length) return;
+    const gz = gzipSync(lines.join("\n"));
+    blocks.push(gz.length);
+    if (!out.write(gz)) await new Promise((r) => out.once("drain", r));
+    lines = [];
+  };
+  for await (const line of createInterface({ input: createReadStream(rowsJsonPath), crlfDelay: Infinity })) {
+    if (!line) continue;
+    lines.push(line);
+    if (lines.length === BLOCK_SIZE) await flush();
+  }
+  await flush();
+  await new Promise<void>((r) => out.end(r));
+  rmSync(rowsJsonPath, { force: true });
+  const totals = JSON.parse(readFileSync(metaPath, "utf8"));
+  writeFileSync(metaPath, JSON.stringify({ ...totals, block_size: BLOCK_SIZE, blocks }));
+  console.error(`wrote ${blocks.length} row blocks (${(statSync(rowsPath).size / 1e6).toFixed(1)} MB)`);
+}
+
 if (upload) {
   for (const [key, file, type] of [
     ["report.parquet", reportPath, "application/vnd.apache.parquet"],
+    ["report-index.parquet", indexPath, "application/vnd.apache.parquet"],
+    ["report-search.parquet", searchPath, "application/vnd.apache.parquet"],
+    ["report-rows.bin", rowsPath, "application/octet-stream"],
+    // Last: it describes the block layout of the files above.
     ["report-meta.json", metaPath, "application/json"],
   ]) {
     const r = spawnSync("npx", ["wrangler", "r2", "object", "put", `osm-website-checker/${key}`, "--file", file, localR2 ? "--local" : "--remote", "--content-type", type], {

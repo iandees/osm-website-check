@@ -28,6 +28,9 @@ export interface CheckMessage {
 const REPORT_FILES: Record<string, string> = {
   "report.parquet": "application/vnd.apache.parquet",
   "report-meta.json": "application/json",
+  "report-index.parquet": "application/vnd.apache.parquet",
+  "report-search.parquet": "application/vnd.apache.parquet",
+  "report-rows.bin": "application/octet-stream",
 };
 
 function authorized(req: Request, env: Env): boolean {

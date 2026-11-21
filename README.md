@@ -4,7 +4,11 @@ Finds broken, hijacked, parked, and upgradeable `website`-style tags in OpenStre
 
 - **Local:** extracts URL tags from a `.osm.pbf` with osmium, validates syntax, and dedupes URLs. Each object is also placed in a country, region and city using OSM admin boundaries.
 - **Cloudflare Worker:** checks each URL from Cloudflare's network (not your IP) via a Queue, and stores results in D1.
-- **Dashboard:** a static page on the same Worker that queries a Parquet report in R2 using DuckDB-WASM.
+- **Dashboard:** a static page on the same Worker, using DuckDB-WASM. The export writes the files it reads to R2:
+  - `report-index.parquet` (~3 MB): the filter and count columns. Downloaded once and queried in memory.
+  - `report-search.parquet`: names and domains. Downloaded the first time a search box is used.
+  - `report-rows.bin`: full rows as gzip blocks of 1,000. A page fetches its blocks by Range. Block lengths are in `report-meta.json`.
+  - `report.parquet`: the full report, for your own analysis.
   - Drill down by country, region and city. The filter state lives in the URL hash, so a view can be shared.
   - Export the obvious fixes as a JOSM-ready `.osm` file.
 
@@ -83,7 +87,7 @@ export API_TOKEN=...
 npm run extract -- https://download.geofabrik.de/north-america/us/delaware/delaware-latest.osm.pbf
 npm run enqueue                                     # re-runnable; skips URLs checked in last RECHECK_DAYS
 npx wrangler queues info osm-website-checks         # watch the backlog drain
-npm run export                                      # builds data/report.parquet + report-meta.json and uploads to R2
+npm run export                                      # builds data/report*.{parquet,bin,json} and uploads to R2
 ```
 
 `extract` takes a local file or a URL. A URL is **streamed**: the input is read up to three times straight from the download and never stored.
