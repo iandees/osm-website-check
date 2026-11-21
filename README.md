@@ -83,7 +83,7 @@ export API_TOKEN=...
 npm run extract -- https://download.geofabrik.de/north-america/us/delaware/delaware-latest.osm.pbf
 npm run enqueue                                     # re-runnable; skips URLs checked in last RECHECK_DAYS
 npx wrangler queues info osm-website-checks         # watch the backlog drain
-npm run export                                      # builds data/report.parquet and uploads to R2
+npm run export                                      # builds data/report.parquet + report-meta.json and uploads to R2
 ```
 
 `extract` takes a local file or a URL. A URL is **streamed**: the input is read up to three times straight from the download and never stored.

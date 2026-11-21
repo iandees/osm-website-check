@@ -8,7 +8,7 @@
  * dirs given, every data/<dir> containing a tags.ndjson is included. Objects that appear in
  * more than one (overlapping) extract are kept once.
  *
- * Writes data/results.ndjson and data/report.parquet, then uploads the parquet to R2.
+ * Writes data/results.ndjson, data/report.parquet and data/report-meta.json, then uploads both report files to R2.
  */
 import { spawnSync } from "node:child_process";
 import { createReadStream, createWriteStream, existsSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -25,6 +25,7 @@ const localR2 = args.includes("--local"); // upload to wrangler dev's local R2 i
 
 const resultsPath = join(outDir, "results.ndjson");
 const reportPath = join(outDir, "report.parquet");
+const metaPath = join(outDir, "report-meta.json");
 
 const named = args.filter((a, i) => !a.startsWith("--") && args[i - 1] !== "--out");
 const regionDirs: string[] = named.length
@@ -150,7 +151,13 @@ CREATE TABLE c AS SELECT * FROM read_json('${comparePath}', format='newline_deli
   osm_type: 'VARCHAR', osm_id: 'BIGINT', key: 'VARCHAR', part: 'INTEGER', data_findings: 'VARCHAR', data_suggestions: 'VARCHAR',
   site_phone: 'VARCHAR', site_opening_hours: 'VARCHAR', site_address: 'VARCHAR', site_distance_m: 'INTEGER'});
 
-COPY (
+-- rid is the dashboard's display order, and the file is sorted by it: a page of the table
+-- is a narrow rid range, so the dashboard fetches just those row groups instead of every
+-- column of every row. Place columns are tiny, so filtering by place stays cheap unsorted.
+COPY (SELECT row_number() OVER (
+    ORDER BY CASE severity WHEN 'error' THEN 0 WHEN 'warning' THEN 1 WHEN 'fixable' THEN 2 ELSE 3 END,
+      problem, final_domain, osm_type, osm_id, key, part)::INTEGER AS rid, *
+  FROM (
   SELECT j.* EXCLUDE (suggested_url, chain, structured, osm_tags),
     c.data_findings, c.data_suggestions, c.site_phone, c.site_opening_hours, c.site_address, c.site_distance_m,
     CASE
@@ -167,9 +174,13 @@ COPY (
       END
     END AS suggested_value
   FROM j LEFT JOIN c USING (osm_type, osm_id, key, part)
-  -- Geographic sort lets DuckDB-WASM skip row groups when the dashboard filters by place.
-  ORDER BY country_code, region, city, severity, problem, final_domain, osm_type, osm_id
-) TO '${reportPath}' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 50000);
+  ) ORDER BY rid
+) TO '${reportPath}' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 10000);
+
+-- Header totals for the dashboard; count(DISTINCT url) would read the whole url column.
+COPY (SELECT count(*)::INTEGER AS tags, count(DISTINCT url)::INTEGER AS urls,
+    count(DISTINCT url) FILTER (WHERE verdict IS NOT NULL)::INTEGER AS checked, max(checked_at) AS last
+  FROM '${reportPath}') TO '${metaPath}' (FORMAT json);
 
 SELECT severity, problem, count(*) AS n FROM '${reportPath}' GROUP BY ALL ORDER BY severity, n DESC;
 SELECT unnest(string_split(data_findings, ',')) AS finding, count(*) AS n FROM '${reportPath}' WHERE data_findings IS NOT NULL GROUP BY 1 ORDER BY n DESC;
@@ -177,10 +188,13 @@ SELECT unnest(string_split(data_findings, ',')) AS finding, count(*) AS n FROM '
 rmSync(dbPath, { force: true });
 
 if (upload) {
-  const r = spawnSync(
-    "npx",
-    ["wrangler", "r2", "object", "put", "osm-website-checker/report.parquet", "--file", reportPath, localR2 ? "--local" : "--remote", "--content-type", "application/vnd.apache.parquet"],
-    { stdio: "inherit" },
-  );
-  if (r.status !== 0) process.exit(r.status ?? 1);
+  for (const [key, file, type] of [
+    ["report.parquet", reportPath, "application/vnd.apache.parquet"],
+    ["report-meta.json", metaPath, "application/json"],
+  ]) {
+    const r = spawnSync("npx", ["wrangler", "r2", "object", "put", `osm-website-checker/${key}`, "--file", file, localR2 ? "--local" : "--remote", "--content-type", type], {
+      stdio: "inherit",
+    });
+    if (r.status !== 0) process.exit(r.status ?? 1);
+  }
 }

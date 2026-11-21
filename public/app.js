@@ -71,6 +71,12 @@ function countryLabel(code, name) {
 
 // ---------- DuckDB ----------
 
+// Precomputed header totals; fetched alongside the DuckDB download so the header fills in first.
+const metaPromise = fetch("data/report-meta.json")
+  .then((r) => (r.ok ? r.json() : null))
+  .catch(() => null);
+
+setLoading("Starting the query engine…");
 const bundle = await duckdb.selectBundle(duckdb.getJsDelivrBundles());
 const workerUrl = URL.createObjectURL(new Blob([`importScripts("${bundle.mainWorker}");`], { type: "text/javascript" }));
 const db = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), new Worker(workerUrl));
@@ -78,6 +84,8 @@ await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
 URL.revokeObjectURL(workerUrl);
 await db.registerFileURL("report.parquet", new URL("data/report.parquet", location.href).href, duckdb.DuckDBDataProtocol.HTTP, false);
 const conn = await db.connect();
+// Keep the parquet footer between queries instead of re-reading it every time.
+await conn.query("SET enable_object_cache = true");
 
 async function query(sql, params = []) {
   const stmt = await conn.prepare(sql);
@@ -89,6 +97,14 @@ async function query(sql, params = []) {
 }
 
 // ---------- helpers ----------
+
+/** Show (msg) or hide (no msg) the loading indicator above the table. */
+function setLoading(msg) {
+  const el = document.getElementById("loading");
+  el.hidden = !msg;
+  el.querySelector(".msg").textContent = msg ?? "";
+  document.querySelector("main").setAttribute("aria-busy", msg ? "true" : "false");
+}
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -206,8 +222,11 @@ async function loadGeo() {
 // ---------- summary ----------
 
 async function loadMeta() {
-  const [m] = await query(`SELECT count(*)::INTEGER AS tags, count(DISTINCT url)::INTEGER AS urls,
-    count(DISTINCT url) FILTER (WHERE verdict IS NOT NULL)::INTEGER AS checked, max(checked_at) AS last FROM ${R}`);
+  // Older exports have no meta file; fall back to computing it (reads the whole url column).
+  const m =
+    (await metaPromise) ??
+    (await query(`SELECT count(*)::INTEGER AS tags, count(DISTINCT url)::INTEGER AS urls,
+      count(DISTINCT url) FILTER (WHERE verdict IS NOT NULL)::INTEGER AS checked, max(checked_at) AS last FROM ${R}`))[0];
   $("meta").textContent =
     `${m.tags.toLocaleString()} tag values · ${m.urls.toLocaleString()} unique URLs · ${m.checked.toLocaleString()} checked` +
     (m.last ? ` · last check ${m.last.slice(0, 10)}` : "");
@@ -300,10 +319,13 @@ async function loadTable() {
   const [{ n }] = await query(`SELECT count(*)::INTEGER AS n FROM ${R} ${w.sql}`, w.params);
   const pages = Math.max(1, Math.ceil(n / PAGE));
   if (state.page >= pages) state.page = pages - 1;
-  const rows = await query(
-    `SELECT * FROM ${R} ${w.sql} ORDER BY ${SEV_ORDER}, problem, final_domain, osm_id LIMIT ${PAGE} OFFSET ${state.page * PAGE}`,
-    w.params,
-  );
+  // Two steps: find the page's row ids (reads only the filter columns), then fetch just those
+  // rows. The file is sorted by rid, so DuckDB only downloads the row groups they're in;
+  // a single SELECT * ... ORDER BY ... LIMIT would download every column of every row.
+  const ids = (await query(`SELECT rid FROM ${R} ${w.sql} ORDER BY rid LIMIT ${PAGE} OFFSET ${state.page * PAGE}`, w.params)).map((r) => r.rid);
+  const rows = ids.length
+    ? await query(`SELECT * FROM ${R} WHERE rid BETWEEN ? AND ? AND rid IN (${ids.join(",")}) ORDER BY rid`, [ids[0], ids.at(-1)])
+    : [];
   $("rows").innerHTML = rows.map(renderRow).join("") || `<tr><td colspan="8" class="muted">No matching rows.</td></tr>`;
   $("page-info").textContent = `${n.toLocaleString()} rows · page ${state.page + 1} of ${pages.toLocaleString()}`;
   $("prev").disabled = state.page === 0;
@@ -314,15 +336,20 @@ let generation = 0;
 async function refresh({ geo = false } = {}) {
   const g = ++generation;
   writeHash();
+  setLoading("Loading…");
   try {
     if (geo) await loadGeo();
     if (g !== generation) return;
+    setLoading("Counting problems…");
     await loadSummary();
     if (g !== generation) return;
+    setLoading("Loading rows…");
     await loadTable();
   } catch (e) {
     console.error(e);
     $("meta").textContent = `Query failed: ${e.message}`;
+  } finally {
+    if (g === generation) setLoading();
   }
 }
 
@@ -447,9 +474,11 @@ try {
   $("f-domain").value = state.domain;
   $("f-text").value = state.text;
   $("f-hide-ok").checked = state.hideOk;
+  setLoading("Reading the report…");
   await loadMeta();
   await refresh({ geo: true });
 } catch (e) {
   console.error(e);
+  setLoading();
   $("meta").textContent = "Couldn't load report.parquet — has `npm run export` been run?";
 }

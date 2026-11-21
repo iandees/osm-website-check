@@ -25,7 +25,10 @@ export interface CheckMessage {
   url: string;
 }
 
-const REPORT_KEY = "report.parquet";
+const REPORT_FILES: Record<string, string> = {
+  "report.parquet": "application/vnd.apache.parquet",
+  "report-meta.json": "application/json",
+};
 
 function authorized(req: Request, env: Env): boolean {
   const h = req.headers.get("authorization") ?? "";
@@ -94,11 +97,11 @@ async function handleStats(env: Env): Promise<Response> {
 /** Serve the report parquet from R2 with Range support (DuckDB-WASM reads it in pieces). */
 async function handleReport(req: Request, env: Env): Promise<Response> {
   const name = new URL(req.url).pathname.replace(/^\/data\//, "");
-  if (name !== REPORT_KEY) return new Response("not found", { status: 404 });
+  if (!Object.hasOwn(REPORT_FILES, name)) return new Response("not found", { status: 404 });
 
   const headers = new Headers({
     "accept-ranges": "bytes",
-    "content-type": "application/vnd.apache.parquet",
+    "content-type": REPORT_FILES[name],
     "cache-control": "public, max-age=300",
     "access-control-allow-origin": "*",
     "access-control-expose-headers": "content-length, content-range, accept-ranges, etag",

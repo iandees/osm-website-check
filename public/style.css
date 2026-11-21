@@ -90,3 +90,15 @@ details summary { cursor: pointer; font-weight: 600; }
 .fix-options { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
 .fix-options label { display: flex; gap: 6px; align-items: center; }
 .note { color: var(--muted); font-size: 12px; }
+
+/* Loading indicator */
+.loading { display: flex; align-items: center; gap: 8px; margin: 4px 0 0; color: var(--muted); min-height: 1.5em; }
+.loading[hidden] { display: flex; visibility: hidden; } /* keep its space so the page doesn't jump */
+.spinner {
+  width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 25%, transparent); border-top-color: var(--accent);
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
+main[aria-busy="true"] #rows, main[aria-busy="true"] .cards { opacity: 0.55; transition: opacity 0.15s; }
