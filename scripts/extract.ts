@@ -157,4 +157,4 @@ await new Promise<void>((r) => urlsOut.end(r));
 
 console.error(JSON.stringify({ ...stats, unique_urls: urls.size, to_check: keep.length, sampled_out: sampledOut.size }, null, 2));
 
-if (!skipAdmin) assignAdmin(boundarySource ?? combined, outDir);
+if (!skipAdmin) await assignAdmin(boundarySource ?? combined, outDir);

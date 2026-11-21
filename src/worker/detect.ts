@@ -20,6 +20,7 @@ export const PARKING_NAMESERVERS = [
   "ztomy.com",
   "domainnamesales.com",
   "fabulous.com",
+  "park-my-domain.net",
 ];
 
 /** Registrable domains that a "website" should never end up on. */
