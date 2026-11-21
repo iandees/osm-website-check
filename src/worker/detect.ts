@@ -55,6 +55,7 @@ const PARKING_BODY_PATTERNS: [RegExp, string][] = [
 ];
 
 /** Strong indicators of hijacked/expired domains reused for gambling or pharma spam. */
+// No loan patterns: payday lenders are real storefront businesses in many countries.
 const SPAM_PATTERNS: RegExp[] = [
   /slot\s*gacor/i,
   /situs\s+(?:slot|judi|togel)/i,
@@ -67,7 +68,6 @@ const SPAM_PATTERNS: RegExp[] = [
   /\bscatter\s+hitam\b/i,
   /\bbuy\s+(?:cheap\s+)?(?:viagra|cialis|levitra)\b/i,
   /\breplica\s+watches\b/i,
-  /\bpayday\s+loans?\b/i,
 ];
 
 export function isParkingNameserver(ns: string): boolean {
