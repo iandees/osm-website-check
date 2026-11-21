@@ -2,12 +2,14 @@
  * Push unique URLs to the Worker, which queues them for checking.
  *
  *   WORKER_URL=https://osm-website-checker.<you>.workers.dev API_TOKEN=... \
- *     npm run enqueue -- [data/urls.txt] [--limit N] [--force]
+ *     npm run enqueue -- [data/urls.txt] [--limit N] [--recheck-days N] [--force]
  *
  * Per-domain sampling happens in `extract` (--max-per-domain), so urls.txt is already sampled.
  *
  * URLs are shuffled so no single site gets hammered, and the Worker skips any URL
- * checked within RECHECK_DAYS unless --force is given — so re-running resumes.
+ * checked within the last N days (--recheck-days, default the Worker's RECHECK_DAYS of 30)
+ * unless --force is given. So re-running resumes, and running it every N days refreshes
+ * only the stale results.
  */
 import { readFileSync } from "node:fs";
 
@@ -19,6 +21,7 @@ const flag = (name: string) => {
 };
 const limit = flag("--limit");
 const force = args.includes("--force");
+const recheckDays = flag("--recheck-days");
 
 const WORKER_URL = process.env.WORKER_URL;
 const API_TOKEN = process.env.API_TOKEN;
@@ -50,7 +53,7 @@ async function worker() {
       const res = await fetch(`${WORKER_URL}/api/enqueue`, {
         method: "POST",
         headers: { authorization: `Bearer ${API_TOKEN}`, "content-type": "application/json" },
-        body: JSON.stringify({ urls: c, force }),
+        body: JSON.stringify({ urls: c, force, recheck_days: recheckDays }),
       });
       if (res.ok) {
         const j = (await res.json()) as { enqueued: number; skipped: number };

@@ -61,13 +61,14 @@ async function pool<T>(items: readonly T[], concurrency: number, fn: (t: T) => P
 
 /** POST /api/enqueue {urls: string[], force?: boolean} — skips URLs checked recently unless force. */
 async function handleEnqueue(req: Request, env: Env): Promise<Response> {
-  const body = (await req.json()) as { urls?: string[]; force?: boolean };
+  const body = (await req.json()) as { urls?: string[]; force?: boolean; recheck_days?: number };
   const urls = [...new Set((body.urls ?? []).filter((u) => typeof u === "string" && /^https?:\/\//.test(u)))];
   if (urls.length > 5000) return json({ error: "max 5000 urls per request" }, 400);
 
   let todo = urls;
   if (!body.force) {
-    const days = Number(env.RECHECK_DAYS || "30");
+    // recheck_days lets a run choose its own refresh interval; RECHECK_DAYS is the default.
+    const days = Number.isFinite(body.recheck_days) && body.recheck_days! >= 0 ? body.recheck_days! : Number(env.RECHECK_DAYS || "30");
     const cutoff = new Date(Date.now() - days * 86400_000).toISOString();
     const recent = new Set<string>();
     // D1 caps bound parameters at 100 per statement.

@@ -89,6 +89,7 @@ details.josm {
 details summary { cursor: pointer; font-weight: 600; }
 .fix-options { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
 .fix-options label { display: flex; gap: 6px; align-items: center; }
+#josm-batch { width: 5em; }
 .note { color: var(--muted); font-size: 12px; }
 
 /* Loading indicator */

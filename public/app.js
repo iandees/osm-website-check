@@ -1,5 +1,5 @@
 import * as duckdb from "https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.29.0/+esm";
-import { buildJosmFile, MAX_OBJECTS } from "./josm.js";
+import { buildJosmFile, MAX_OBJECTS as JOSM_BATCH } from "./josm.js";
 
 // NOTE: DuckDB-WASM 1.29 bundles DuckDB 1.1 — test new SQL against that version, not a newer CLI.
 
@@ -485,21 +485,12 @@ function saveFile(blob, name) {
 
 // ---------- JOSM ----------
 
-/** Full rows for a rid query, refusing up front when there are far too many to edit. */
-async function rowsFor(sql, params, status) {
-  const ids = (await query(sql, params)).map((r) => r.rid);
-  // Each object has at least one row, so this many rows can't fit under the object limit.
-  if (ids.length > MAX_OBJECTS * 4) {
-    throw new Error(`${ids.length.toLocaleString()} rows match — narrow the filters (e.g. pick a region).`);
-  }
-  return getRows(ids, (done, total) => (status.textContent = `Reading report rows… ${done}/${total} blocks`));
-}
-
 async function onBuildJosm() {
   const fixes = [...document.querySelectorAll("input[name=fix]:checked")].map((el) => el.value).filter((p) => FIXABLE.includes(p));
   const addTags = [...document.querySelectorAll("input[name=add]:checked")].map((el) => el.value);
   const status = $("josm-status");
   const button = $("josm-build");
+  const batchInput = $("josm-batch");
   if (!fixes.length && !addTags.length) {
     status.textContent = "Pick at least one kind of fix.";
     return;
@@ -507,22 +498,39 @@ async function onBuildJosm() {
   button.disabled = true;
   try {
     // Uses every filter except the problem/finding pickers, which the checkboxes replace.
-    let rows = [];
-    if (fixes.length) {
-      const w = where({ skipProblem: true, skipFinding: true, extra: [`problem IN (${fixes.map(() => "?").join(",")})`, "fixable"] });
-      rows = await rowsFor(`SELECT rid FROM ${R} ${w.sql}`, [...w.params, ...fixes], status);
+    const kinds = [];
+    if (fixes.length) kinds.push(`(problem IN (${fixes.map(() => "?").join(",")}) AND fixable)`);
+    if (addTags.length) kinds.push("has_adds");
+    const w = where({ skipProblem: true, skipFinding: true, extra: [`(${kinds.join(" OR ")})`] });
+    const params = [...w.params, ...fixes];
+    const [{ n }] = await query(`SELECT count(*)::INTEGER AS n FROM ${R} ${w.sql}`, params);
+    // One report row is one tag change (or one website-data addition), so batches of
+    // JOSM_BATCH rows keep each file at or under that many changes and objects.
+    const batches = Math.max(1, Math.ceil(n / JOSM_BATCH));
+    const batch = Math.min(Math.max(1, Math.floor(Number(batchInput.value)) || 1), batches);
+    batchInput.value = String(batch);
+    batchInput.max = String(batches);
+    $("josm-batches").textContent = `of ${batches.toLocaleString()}`;
+    const ids = (
+      await query(`SELECT rid FROM ${R} ${w.sql} ORDER BY rid LIMIT ${JOSM_BATCH} OFFSET ${(batch - 1) * JOSM_BATCH}`, params)
+    ).map((r) => r.rid);
+    const rows = await getRows(ids, (done, total) => (status.textContent = `Reading report rows… ${done}/${total} blocks`));
+
+    const fixRows = rows.filter((r) => fixes.includes(r.problem) && r.suggested_value != null);
+    const adds = [];
+    for (const r of rows) {
+      if (!addTags.length || !r.data_suggestions) continue;
+      const s = JSON.parse(r.data_suggestions);
+      for (const tag of addTags) if (s[tag]) adds.push({ osm_type: r.osm_type, osm_id: r.osm_id, tag, value: s[tag] });
     }
-    let adds = [];
-    if (addTags.length) {
-      const w = where({ skipProblem: true, skipFinding: true, extra: ["has_adds"] });
-      for (const r of await rowsFor(`SELECT rid FROM ${R} ${w.sql}`, w.params, status)) {
-        const s = JSON.parse(r.data_suggestions);
-        for (const tag of addTags) if (s[tag]) adds.push({ osm_type: r.osm_type, osm_id: r.osm_id, tag, value: s[tag] });
-      }
+    const { xml, summary } = await buildJosmFile(fixRows, (msg) => (status.textContent = msg), { adds });
+    const range = `rows ${((batch - 1) * JOSM_BATCH + 1).toLocaleString()}–${((batch - 1) * JOSM_BATCH + ids.length).toLocaleString()} of ${n.toLocaleString()}`;
+    status.textContent = `Batch ${batch} of ${batches} (${range}). ${summary}`;
+    if (xml) {
+      const suffix = batches > 1 ? `-batch${batch}` : "";
+      saveFile(new Blob([xml], { type: "application/xml" }), `osm-website-fixes-${new Date().toISOString().slice(0, 10)}${suffix}.osm`);
+      if (batch < batches) batchInput.value = String(batch + 1);
     }
-    const { xml, summary } = await buildJosmFile(rows, (msg) => (status.textContent = msg), { adds });
-    status.textContent = summary;
-    if (xml) saveFile(new Blob([xml], { type: "application/xml" }), `osm-website-fixes-${new Date().toISOString().slice(0, 10)}.osm`);
   } catch (e) {
     console.error(e);
     status.textContent = `Failed: ${e.message}`;
@@ -531,8 +539,13 @@ async function onBuildJosm() {
   }
 }
 
-
 // ---------- wiring ----------
+
+/** A different selection means different batches, so start again from the first. */
+function resetJosmBatch() {
+  $("josm-batch").value = "1";
+  $("josm-batches").textContent = "";
+}
 
 let debounce;
 function onFilter(e) {
@@ -555,6 +568,7 @@ function onFilter(e) {
     state.city = $("f-city").value;
   }
   state.page = 0;
+  resetJosmBatch();
   clearTimeout(debounce);
   debounce = setTimeout(() => refresh({ geo }), e.type === "input" ? 250 : 0);
 }
@@ -564,6 +578,7 @@ $("prev").addEventListener("click", () => { state.page--; refresh(); });
 $("next").addEventListener("click", () => { state.page++; refresh(); });
 $("download").addEventListener("click", downloadCsv);
 $("josm-build").addEventListener("click", onBuildJosm);
+document.querySelectorAll("input[name=fix], input[name=add]").forEach((el) => el.addEventListener("change", resetJosmBatch));
 $("summary").addEventListener("click", (e) => {
   const card = e.target.closest(".card");
   if (!card) return;

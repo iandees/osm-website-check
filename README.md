@@ -85,7 +85,7 @@ export WORKER_URL=https://osm-website-checker.<subdomain>.workers.dev
 export API_TOKEN=...
 
 npm run extract -- https://download.geofabrik.de/north-america/us/delaware/delaware-latest.osm.pbf
-npm run enqueue                                     # re-runnable; skips URLs checked in last RECHECK_DAYS
+npm run enqueue                                     # re-runnable; skips URLs checked in the last 30 days (--recheck-days N)
 npx wrangler queues info osm-website-checks         # watch the backlog drain
 npm run export                                      # builds data/report*.{parquet,bin,json} and uploads to R2
 ```
@@ -113,7 +113,7 @@ A regional extract usually lacks the complete country polygon. In that case the 
 
 ### Fixing in JOSM
 
-The dashboard's **Fix in JOSM** panel builds an `.osm` file for everything matching the current filters. You choose which fixes to include: `https_available`, `missing_scheme`, and optionally `redirect`.
+The dashboard's **Fix in JOSM** panel builds an `.osm` file for what matches the current filters, at most 5,000 changes per file. Larger selections are split into numbered batches in table order, and the batch number advances after each download. You choose which fixes to include: `https_available`, `missing_scheme`, and optionally `redirect`.
 
 1. It fetches the current version of each object from the OSM API. Ways come with their nodes, so JOSM loads them as complete objects.
 2. It applies a fix only if the tag still has the exact value the report saw.
@@ -123,6 +123,7 @@ Open the file in JOSM, review it, and upload. Large batches fall under the [Auto
 
 Useful enqueue flags:
 - `--limit N` for a trial run.
+- `--recheck-days N` to re-check only URLs whose last check (`checked_at`) is older than N days. The default is `RECHECK_DAYS` (30). To refresh every N days, re-run `extract` and then `enqueue --recheck-days N` on that schedule.
 - `--force` to re-check URLs regardless of when they were last checked.
 
 To debug one URL without storing it:

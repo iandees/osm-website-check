@@ -52,8 +52,9 @@
 
     <details class="josm">
       <summary>Fix in JOSM</summary>
-      <p>Builds an <code>.osm</code> file you can open in JOSM. It covers every object matching the
-        current filters (place, key, domain, search) and applies the fixes below. Current object
+      <p>Builds an <code>.osm</code> file you can open in JOSM. It covers objects matching the
+        current filters (place, key, domain, search) and applies the fixes below, up to 5,000 changes
+        per file. Bigger selections are split into batches, in table order. Current object
         versions are fetched from the OSM API, and a tag is changed only if it still has the value
         this report saw.</p>
       <div class="fix-options">
@@ -62,6 +63,7 @@
         <label><input type="checkbox" name="fix" value="redirect"> follow same-domain permanent redirects</label>
         <label><input type="checkbox" name="add" value="phone"> add missing <code>phone</code> from the website</label>
         <label><input type="checkbox" name="add" value="opening_hours"> add missing <code>opening_hours</code> from the website</label>
+        <label>Batch <input id="josm-batch" type="number" min="1" value="1" inputmode="numeric"> <span id="josm-batches"></span></label>
         <button id="josm-build" type="button">Build .osm file</button>
       </div>
       <p id="josm-status" class="help" role="status"></p>
