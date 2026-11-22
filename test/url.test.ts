@@ -59,9 +59,28 @@ describe("parseOplLine", () => {
 });
 
 describe("detect", () => {
-  it("spots slot spam", () => expect(spamReason("SLOT GACOR Hari Ini", "")).not.toBeNull());
-  it("ignores a single body mention", () => expect(spamReason("Riverside Casino", "<p>online casino payday loan</p>")).toBeNull());
-  it("spots parking pages", () => expect(parkingReasonFromBody("<h1>This domain is for sale!</h1>")).toBe("for_sale_text"));
+  it("spots slot spam", () =>
+    expect(spamReason("<title>SLOT GACOR Hari Ini | Situs Slot88 Resmi</title><p>Link slot gacor maxwin</p>")).toBe(
+      "spam:slot gacor x2, situs slot/judi/togel x1, slot 88/777/online x1, maxwin x1",
+    ));
+  it("needs two distinct patterns", () =>
+    expect(spamReason("<title>Tri-City Curling Club</title><p>Book a slot online. Book a slot online!</p>")).toBeNull());
+  it("ignores spam words in scripts and attributes", () =>
+    expect(spamReason(`<meta name="keywords" content="slot gacor, togel"><script>var a="togel maxwin"</script><p>Pizza</p>`)).toBeNull());
+  it("accepts one pattern after an off-site redirect", () => {
+    const page = "<title>Daftar Togel Resmi</title><p>Login</p>";
+    expect(spamReason(page)).toBeNull();
+    expect(spamReason(page, undefined, true)).toBe("spam:togel x1 (after an off-site redirect)");
+  });
+  it("doesn't flag lenders", () => expect(spamReason("<title>Payday Loans & Cash Advances | Check `n Go</title>")).toBeNull());
+  it("spots parking pages", () =>
+    expect(parkingReasonFromBody("<h1>This domain is for sale!</h1>")).toBe(`for_sale_text:"This domain is for sale"`));
+  it("spots for-sale titles", () => {
+    expect(parkingReasonFromBody("<title>weggywinery.com is for sale</title>")).toBe(`for_sale_text:"weggywinery.com is for sale"`);
+    expect(parkingReasonFromBody("<title>This website is for sale!</title>")).toMatch(/^for_sale_text/);
+  });
+  it("ignores for-sale text hidden in scripts", () =>
+    expect(parkingReasonFromBody(`<script>var t="buy this domain"</script><p>Welcome to our bakery</p>`)).toBeNull());
   it("matches parking NS", () => {
     expect(isParkingNameserver("ns1.sedoparking.com.")).toBe(true);
     expect(isParkingNameserver("ns1.notsedoparking.com")).toBe(false);

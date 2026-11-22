@@ -166,10 +166,13 @@ COPY (SELECT row_number() OVER (
       problem, final_domain, osm_type, osm_id, key, part)::INTEGER AS rid, *
   FROM (
   SELECT j.* EXCLUDE (suggested_url, chain, structured, osm_tags),
+    -- "301 a.com → 403 b.com": each hop's status and host, so reviewers can see why.
+    CASE WHEN json_array_length(chain) > 1 THEN array_to_string(list_transform(CAST(chain AS JSON[]),
+      lambda h: (h->>'status') || ' ' || regexp_extract(h->>'url', '^[a-z]+://([^/?#]+)', 1)), ' → ') END AS hops,
     c.data_findings, c.data_suggestions, c.site_phone, c.site_opening_hours, c.site_address, c.site_distance_m,
     CASE
       WHEN problem IN ('empty', 'unparseable', 'bad_scheme', 'email', 'invalid_host', 'spam', 'parked', 'dns_dead') THEN 'error'
-      WHEN problem IN ('http_error', 'tls_error', 'connect_error', 'timeout', 'redirect_error', 'offsite_redirect') THEN 'warning'
+      WHEN problem IN ('http_error', 'deep_link_dead', 'tls_error', 'connect_error', 'timeout', 'redirect_error', 'offsite_redirect') THEN 'warning'
       WHEN problem IN ('https_available', 'missing_scheme', 'redirect') THEN 'fixable'
       ELSE 'info'
     END AS severity,

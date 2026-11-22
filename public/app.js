@@ -19,6 +19,7 @@ const STATUSES = [
   ["error", "email", "An email address in a website tag. It probably belongs in email=*."],
   ["error", "invalid_host", "The host has no valid domain suffix (a typo or a local network name)."],
   ["warning", "http_error", "The server answered with an error page such as 404 Not Found or 500."],
+  ["warning", "deep_link_dead", "This page is gone (404 or 410), but the site's home page works. Link to a current page or the home page instead."],
   ["warning", "tls_error", "The HTTPS certificate is expired, self-signed, or for a different host."],
   ["warning", "connect_error", "Couldn't connect to the server at all."],
   ["warning", "timeout", "The server didn't respond within 15 seconds."],
@@ -391,7 +392,9 @@ function renderRow(r) {
     `<span class="pill ${r.severity}">${esc(r.problem)}</span>` +
     (r.detail ? `<span class="detail">${esc(r.detail)}</span>` : "") +
     (r.http_status ? `<span class="detail">HTTP ${r.http_status}${r.redirect_count ? ` after ${r.redirect_count} redirect(s)` : ""}</span>` : "");
-  const lands = r.final_url ? `${externalLink(r.final_url)}${r.title ? `<span class="detail">${esc(r.title)}</span>` : ""}` : "";
+  const lands = r.final_url
+    ? `${externalLink(r.final_url)}${r.title ? `<span class="detail">${esc(r.title)}</span>` : ""}${r.hops ? `<span class="detail">via ${esc(r.hops)}</span>` : ""}`
+    : "";
   const place = [r.city, r.region, r.country_code].filter(Boolean).join(", ");
   const suggestions = r.data_suggestions ? JSON.parse(r.data_suggestions) : {};
   const siteData = r.data_findings

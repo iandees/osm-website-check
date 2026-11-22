@@ -6,6 +6,7 @@ import {
   spamReason,
   extractTitle,
   extractMetaRefresh,
+  visibleText,
 } from "./detect";
 import { extractStructured } from "../shared/structured";
 
@@ -21,6 +22,7 @@ export type Verdict =
   | "timeout"
   | "redirect_error" // loop / too many / non-http target
   | "http_error" // 4xx (not auth/bot) or 5xx
+  | "deep_link_dead" // 404/410 on a sub-page, but the site's home page works
   | "blocked" // 401/403/429/challenge — inconclusive, probably bot protection
   | "skipped";
 
@@ -154,30 +156,37 @@ function cloudflareEdgeError(status: number): FetchError | null {
 function isBlocked(res: Response): boolean {
   if (res.headers.get("cf-mitigated") === "challenge") return true;
   const s = res.status;
-  return s === 401 || s === 403 || s === 429 || s === 999 || (s === 503 && res.headers.get("server") === "cloudflare");
+  // 520: Cloudflare got an empty or unexpected reply from the origin, which is often a bot
+  // filter dropping the request rather than a broken site.
+  return s === 401 || s === 403 || s === 429 || s === 520 || s === 999 || (s === 503 && res.headers.get("server") === "cloudflare");
 }
 
 async function followChain(start: string, opts: CheckOptions): Promise<ChainOutcome> {
   const maxHops = opts.maxHops ?? 10;
   const chain: Hop[] = [];
   const seen = new Set<string>();
+  // Cookies set along the chain, per registrable domain. Many sites redirect to set a cookie
+  // and then back to the same URL; without sending it back, that looks like a loop.
+  const jar = new Map<string, Map<string, string>>();
   let current = start;
 
   for (let i = 0; i <= maxHops; i++) {
-    if (seen.has(current)) {
+    const domain = registrableDomain(current) ?? new URL(current).hostname;
+    const cookies = jar.get(domain);
+    const cookieHeader = cookies?.size ? [...cookies].map(([k, v]) => `${k}=${v}`).join("; ") : "";
+    // Revisiting a URL only counts as a loop if we have nothing new to send it.
+    const visit = `${current}\n${cookieHeader}`;
+    if (seen.has(visit)) {
       return { chain, finalUrl: current, status: null, error: "redirect_error", errorDetail: "redirect_loop", html: null, blocked: false };
     }
-    seen.add(current);
+    seen.add(visit);
 
     if (isIpHost(new URL(current).hostname) && i > 0) {
       // Workers can't fetch bare IPs; record where it went and stop.
       return { chain, finalUrl: current, status: null, error: "redirect_error", errorDetail: "redirect_to_ip", html: null, blocked: false };
     }
 
-    if (opts.allowFetch) {
-      const domain = registrableDomain(current) ?? new URL(current).hostname;
-      if (!(await opts.allowFetch(domain))) throw new RateLimitedError(domain);
-    }
+    if (opts.allowFetch && !(await opts.allowFetch(domain))) throw new RateLimitedError(domain);
 
     let res: Response;
     try {
@@ -188,6 +197,7 @@ async function followChain(start: string, opts: CheckOptions): Promise<ChainOutc
           "user-agent": opts.userAgent,
           accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
           "accept-language": "en;q=0.8,*;q=0.5",
+          ...(cookieHeader ? { cookie: cookieHeader } : {}),
         },
         signal: AbortSignal.timeout(opts.timeoutMs),
       });
@@ -202,6 +212,12 @@ async function followChain(start: string, opts: CheckOptions): Promise<ChainOutc
 
     const hop: Hop = { url: current, status: res.status };
     chain.push(hop);
+    for (const c of res.headers.getSetCookie()) {
+      const m = /^\s*([^=;\s]+)=([^;]*)/.exec(c);
+      if (!m) continue;
+      if (!jar.has(domain)) jar.set(domain, new Map());
+      jar.get(domain)!.set(m[1], m[2]);
+    }
 
     const loc = res.headers.get("location");
     if (res.status >= 300 && res.status < 400 && loc) {
@@ -273,6 +289,14 @@ function suggestion(original: string, candidate: string | null): string | null {
   return stripSlash(out) === stripSlash(original) ? null : out;
 }
 
+/** For a dead sub-page: does the site's home page load? False for the home page itself. */
+async function homePageWorks(pageUrl: string, opts: CheckOptions): Promise<boolean> {
+  const u = new URL(pageUrl);
+  if (u.pathname === "/" && !u.search) return false;
+  const home = await followChain(`${u.protocol}//${u.host}/`, opts);
+  return reachedOk(home) && registrableDomain(home.finalUrl) === registrableDomain(pageUrl);
+}
+
 export async function checkUrl(url: string, opts: CheckOptions): Promise<CheckResult> {
   const base: CheckResult = {
     url,
@@ -304,11 +328,11 @@ export async function checkUrl(url: string, opts: CheckOptions): Promise<CheckRe
   const origDomain = registrableDomain(u.hostname);
   const [dns, ns] = await Promise.all([dnsProblem(u.hostname), origDomain ? nameservers(origDomain) : Promise.resolve([])]);
   base.nameservers = ns.length ? ns.join(",") : null;
+  // A hint only (see PARKING_NAMESERVERS): it's added to detail, never a verdict by itself.
   const parkedNs = ns.find(isParkingNameserver);
+  const nsHint = parkedNs ? `; parking ns:${parkedNs}` : "";
 
-  if (dns) {
-    return { ...base, verdict: parkedNs ? "parked" : "dns_dead", detail: parkedNs ? `ns:${parkedNs}` : dns };
-  }
+  if (dns) return { ...base, verdict: "dns_dead", detail: dns + nsHint };
 
   const isHttp = u.protocol === "http:";
   const httpsUrl = isHttp ? "https://" + url.slice("http://".length) : null;
@@ -339,30 +363,42 @@ export async function checkUrl(url: string, opts: CheckOptions): Promise<CheckRe
   }
 
   // Verdict, most important first.
-  const spam = effective.html ? spamReason(title, effective.html) : null;
-  const parkedBody = effective.html ? parkingReasonFromBody(effective.html) : null;
+  const text = effective.html ? visibleText(effective.html) : null;
+  const offsite = !!(origDomain && finalDomain && origDomain !== finalDomain);
+  const spam = effective.html ? spamReason(effective.html, text!, offsite) : null;
+  const parkedBody = effective.html ? parkingReasonFromBody(effective.html, text!) : null;
+  // A marketplace anywhere in the chain counts, even when its lander then serves a bot
+  // challenge (403) or fails: the redirect itself is the evidence.
+  const marketplace = [...effective.chain.map((h) => h.url), effective.finalUrl]
+    .map((h) => registrableDomain(h))
+    .find((d) => d && PARKING_DESTINATIONS.has(d));
   if (spam) {
     result.verdict = "spam";
     result.detail = spam;
-  } else if (parkedNs) {
+  } else if (marketplace) {
     result.verdict = "parked";
-    result.detail = `ns:${parkedNs}`;
-  } else if (finalDomain && PARKING_DESTINATIONS.has(finalDomain)) {
-    result.verdict = "parked";
-    result.detail = `redirects_to:${finalDomain}`;
+    result.detail = `redirects_to:${marketplace}${nsHint}`;
   } else if (parkedBody && reachedOk(effective)) {
     result.verdict = "parked";
-    result.detail = parkedBody;
+    result.detail = parkedBody + nsHint;
   } else if (effective.error) {
     result.verdict = effective.error;
     result.detail = effective.errorDetail;
+  } else if (effective.blocked && offsite) {
+    // Where the link goes matters more than the destination's bot wall.
+    result.verdict = "offsite_redirect";
+    result.detail = `${origDomain} -> ${finalDomain}; destination blocked (status_${effective.status})`;
   } else if (effective.blocked) {
     result.verdict = "blocked";
     result.detail = `status_${effective.status}`;
   } else if (effective.status !== null && effective.status >= 400) {
     result.verdict = "http_error";
     result.detail = `status_${effective.status}`;
-  } else if (origDomain && finalDomain && origDomain !== finalDomain) {
+    if ((effective.status === 404 || effective.status === 410) && (await homePageWorks(effective.finalUrl, opts))) {
+      result.verdict = "deep_link_dead";
+      result.detail = `status_${effective.status}; home page works`;
+    }
+  } else if (offsite) {
     result.verdict = "offsite_redirect";
     result.detail = `${origDomain} -> ${finalDomain}`;
   } else if (result.redirect_count > 0) {
@@ -370,6 +406,7 @@ export async function checkUrl(url: string, opts: CheckOptions): Promise<CheckRe
   } else {
     result.verdict = "ok";
   }
+  if (nsHint && !result.detail?.includes("parking ns:")) result.detail = result.detail ? result.detail + nsHint : nsHint.slice(2);
 
   if ((result.verdict === "ok" || result.verdict === "redirect") && effective.html) {
     try {

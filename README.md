@@ -33,17 +33,20 @@ Each tag value is split on `;` and every part is checked.
 
 **HTTP checks (Worker), per unique URL:**
 - DNS over HTTPS to `cloudflare-dns.com` for NXDOMAIN and missing addresses, plus the domain's NS records to spot parking nameservers.
-- Follows redirects manually, up to 10 hops, including `<meta http-equiv=refresh>`. Records the full redirect chain.
+- Follows redirects manually, up to 10 hops, including `<meta http-equiv=refresh>`. Cookies set along the way are sent back, so cookie handshakes aren't mistaken for loops. Records the full redirect chain; the report's `hops` column summarizes it (`301 a.com → 403 b.com`).
 - For `http://` URLs, also tries `https://` and suggests the upgrade if it reaches the same site.
 - Reads at most 512 KB of the final page, looking for parking or for-sale pages and gambling/pharma spam (typical of expired domains that were re-registered).
+  - `parked` needs page or redirect evidence: a domain marketplace (HugeDomains, Atom, Sedo, …) anywhere in the redirect chain, even when its lander serves a bot challenge, or for-sale text in the page's visible text. A parking nameserver is only noted in `detail`, because registrars use the same nameservers for working sites.
+  - `spam` needs at least two distinct gambling/pharma patterns in the visible text (scripts and meta keywords don't count). `detail` lists each pattern and its count.
+- A 404/410 on a sub-page triggers one extra request for the site's home page. If that works, the verdict is `deep_link_dead` rather than `http_error`.
 - On working same-site pages, extracts schema.org place data (JSON-LD and microdata): phone, address, coordinates, and opening hours converted to OSM syntax.
 
 | verdict | meaning |
 |---|---|
 | `spam`, `parked`, `dns_dead` | errors: the link should almost certainly be removed or replaced |
-| `http_error`, `tls_error`, `connect_error`, `timeout`, `redirect_error`, `offsite_redirect` | warnings: worth a human look |
+| `http_error`, `deep_link_dead`, `tls_error`, `connect_error`, `timeout`, `redirect_error`, `offsite_redirect` | warnings: worth a human look |
 | `https_available`, `missing_scheme`, `redirect` | fixable: `suggested_value` changes only scheme/host, never the path |
-| `blocked` | 401/403/429/bot challenge: **inconclusive**, not evidence the link is broken |
+| `blocked` | 401/403/429/520/bot challenge: **inconclusive**, not evidence the link is broken |
 | `not_sampled` | not checked: its domain has more than `--max-per-domain` links, and this one wasn't in the sample |
 
 ### Website data vs OSM
