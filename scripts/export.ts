@@ -60,11 +60,21 @@ if (!skipDownload) {
   let after = "";
   let total = 0;
   for (;;) {
-    const res = await fetch(`${WORKER_URL}/api/results?limit=5000&after=${encodeURIComponent(after)}`, {
-      headers: { authorization: `Bearer ${API_TOKEN}` },
-    });
-    if (!res.ok) throw new Error(`results fetch failed: ${res.status} ${await res.text()}`);
-    const j = (await res.json()) as { results: object[]; next: string | null };
+    // A page can fail transiently (D1 hiccup, deploy), so retry with backoff before giving up.
+    let j: { results: object[]; next: string | null } | undefined;
+    for (let attempt = 1; !j; attempt++) {
+      try {
+        const res = await fetch(`${WORKER_URL}/api/results?limit=5000&after=${encodeURIComponent(after)}`, {
+          headers: { authorization: `Bearer ${API_TOKEN}` },
+        });
+        if (!res.ok) throw new Error(`results fetch failed: ${res.status} ${(await res.text()).slice(0, 200)}`);
+        j = (await res.json()) as { results: object[]; next: string | null };
+      } catch (e) {
+        if (attempt >= 5) throw e;
+        console.error(`\n${(e as Error).message}; retrying (${attempt}/5)`);
+        await new Promise((r) => setTimeout(r, 2000 * attempt));
+      }
+    }
     for (const r of j.results) out.write(JSON.stringify(r) + "\n");
     total += j.results.length;
     process.stderr.write(`\r${total} results downloaded`);
