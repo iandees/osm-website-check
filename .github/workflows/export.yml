@@ -34,8 +34,8 @@ jobs:
       - name: Check whether an export is needed
         id: gate
         run: |
-          set -e
-          last=$(curl -fsS -H "authorization: Bearer $API_TOKEN" "$WORKER_URL/api/stats" | jq -r '.last // empty')
+          set -eo pipefail
+          last=$(curl -fsS -H "authorization: Bearer $API_TOKEN" "$WORKER_URL/api/stats" | jq -er '.last')
           published=$(curl -fsS "$WORKER_URL/data/report-meta.json" | jq -r '.last // empty' || true)
           echo "latest check: $last; published report covers: $published"
           age=$(( $(date +%s) - $(date -d "$last" +%s) ))
@@ -55,7 +55,7 @@ jobs:
       - name: Fetch region extracts from R2
         if: steps.gate.outputs.run == 'true'
         run: |
-          set -e
+          set -eo pipefail
           for r in delaware belgium germany us; do
             mkdir -p "data/$r"
             for f in tags.ndjson.gz sampled-out.txt.gz admin.parquet; do
