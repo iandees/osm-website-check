@@ -95,7 +95,8 @@ async function handleResults(url: URL, env: Env): Promise<Response> {
 
 async function handleStats(env: Env): Promise<Response> {
   const { results } = await env.DB.prepare("SELECT verdict, COUNT(*) AS n FROM results GROUP BY verdict ORDER BY n DESC").all();
-  return json({ verdicts: results });
+  const t = await env.DB.prepare("SELECT COUNT(*) AS checked, MAX(checked_at) AS last FROM results").first<{ checked: number; last: string | null }>();
+  return json({ verdicts: results, checked: t?.checked ?? 0, last: t?.last ?? null });
 }
 
 /** Serve the report parquet from R2 with Range support (DuckDB-WASM reads it in pieces). */

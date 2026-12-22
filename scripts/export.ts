@@ -243,9 +243,14 @@ if (upload) {
     // Last: it describes the block layout of the files above.
     ["report-meta.json", metaPath, "application/json"],
   ]) {
-    const r = spawnSync("npx", ["wrangler", "r2", "object", "put", `osm-website-checker/${key}`, "--file", file, localR2 ? "--local" : "--remote", "--content-type", type], {
-      stdio: "inherit",
-    });
+    // With AWS_ENDPOINT_URL_S3 set (R2's S3 endpoint plus a bucket-scoped key), upload with the aws CLI.
+    // That also lifts wrangler's ~300 MB object limit.
+    const r =
+      process.env.AWS_ENDPOINT_URL_S3 && !localR2
+        ? spawnSync("aws", ["s3", "cp", file, `s3://osm-website-checker/${key}`, "--content-type", type], { stdio: "inherit" })
+        : spawnSync("npx", ["wrangler", "r2", "object", "put", `osm-website-checker/${key}`, "--file", file, localR2 ? "--local" : "--remote", "--content-type", type], {
+            stdio: "inherit",
+          });
     if (r.status !== 0) process.exit(r.status ?? 1);
   }
 }
