@@ -1,0 +1,70 @@
+# Daily: once the Worker has stopped producing new results, rebuild the report from every
+# region's extract (stored in R2 by refresh.yml) plus all results in D1, and upload it.
+name: export
+
+on:
+  schedule:
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Export even if nothing changed or checks are still arriving
+        type: boolean
+        default: false
+
+concurrency: export
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      WORKER_URL: ${{ secrets.WORKER_URL }}
+      API_TOKEN: ${{ secrets.API_TOKEN }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+
+      - name: Check whether an export is needed
+        id: gate
+        run: |
+          set -e
+          last=$(npx wrangler d1 execute osm-website-checker --remote --json \
+            --command "SELECT max(checked_at) AS last FROM results" | jq -r '.[0].results[0].last // empty')
+          published=$(curl -fsS "$WORKER_URL/data/report-meta.json" | jq -r '.last // empty' || true)
+          echo "latest check: $last; published report covers: $published"
+          age=$(( $(date +%s) - $(date -d "$last" +%s) ))
+          if [ "${{ inputs.force }}" = "true" ]; then run=true
+          elif [ -z "$last" ]; then echo "no results yet"; run=false
+          elif [ "$last" = "$published" ]; then echo "no new results since the last export"; run=false
+          elif [ "$age" -lt 1800 ]; then echo "checks still arriving (last ${age}s ago); try again later"; run=false
+          else run=true; fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - name: Install DuckDB
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          curl -fsSL -o duckdb.zip https://github.com/duckdb/duckdb/releases/latest/download/duckdb_cli-linux-amd64.zip
+          sudo apt-get install -y unzip
+          sudo unzip -o duckdb.zip -d /usr/local/bin && rm duckdb.zip
+          duckdb --version
+
+      - name: Fetch region extracts from R2
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -e
+          for r in delaware belgium germany us; do
+            mkdir -p "data/$r"
+            for f in tags.ndjson.gz sampled-out.txt.gz admin.parquet; do
+              npx wrangler r2 object get "osm-website-checker/extract/$r/$f" --file "data/$r/$f" --remote || echo "missing $r/$f"
+            done
+            gunzip -f "data/$r"/*.gz
+          done
+
+      - name: Build and upload the report
+        if: steps.gate.outputs.run == 'true'
+        run: npm run export -- data/delaware data/belgium data/germany data/us

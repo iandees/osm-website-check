@@ -1,0 +1,54 @@
+# Monthly: re-extract each region from Geofabrik, queue stale URLs for checking on the Worker,
+# and park the extract outputs in R2 (private `extract/` prefix) for export.yml to pick up.
+name: refresh
+
+on:
+  schedule:
+    - cron: "0 3 1 * *" # 03:00 UTC on the 1st of each month
+  workflow_dispatch:
+    inputs:
+      recheck_days:
+        description: Re-check URLs last checked more than this many days ago
+        default: "30"
+
+jobs:
+  region:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: delaware, url: "https://download.geofabrik.de/north-america/us/delaware-latest.osm.pbf" }
+          - { name: belgium, url: "https://download.geofabrik.de/europe/belgium-latest.osm.pbf" }
+          - { name: germany, url: "https://download.geofabrik.de/europe/germany-latest.osm.pbf" }
+          - { name: us, url: "https://download.geofabrik.de/north-america/us-latest.osm.pbf" }
+    env:
+      WORKER_URL: ${{ secrets.WORKER_URL }}
+      API_TOKEN: ${{ secrets.API_TOKEN }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - name: Install osmium and DuckDB
+        run: |
+          sudo apt-get update && sudo apt-get install -y osmium-tool unzip
+          curl -fsSL -o duckdb.zip https://github.com/duckdb/duckdb/releases/latest/download/duckdb_cli-linux-amd64.zip
+          sudo unzip -o duckdb.zip -d /usr/local/bin && rm duckdb.zip
+          duckdb --version
+      - run: npm ci
+      - name: Extract (streamed from Geofabrik)
+        run: npm run extract -- "${{ matrix.url }}" --out "data/${{ matrix.name }}"
+      - name: Enqueue stale URLs
+        run: npm run enqueue -- "data/${{ matrix.name }}/urls.txt" --recheck-days "${{ inputs.recheck_days || '30' }}"
+      - name: Upload extract outputs to R2
+        run: |
+          set -e
+          cd "data/${{ matrix.name }}"
+          for f in tags.ndjson sampled-out.txt; do gzip -k -f "$f"; done
+          for f in tags.ndjson.gz sampled-out.txt.gz admin.parquet; do
+            [ -s "$f" ] || continue
+            npx wrangler r2 object put "osm-website-checker/extract/${{ matrix.name }}/$f" --file "$f" --remote
+          done
